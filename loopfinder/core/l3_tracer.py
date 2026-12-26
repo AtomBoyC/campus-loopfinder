@@ -120,13 +120,17 @@ def run_l3_loop_trace(target: str, max_hops: int = 16, simulate: bool = False) -
 
     t0 = time.time()
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=25,
-            check=False,
-        )
+        run_kwargs: Dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "timeout": 25,
+            "check": False,
+        }
+        if system == "Windows":
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if no_win:
+                run_kwargs["creationflags"] = no_win
+        proc = subprocess.run(cmd, **run_kwargs)
         raw_bytes = proc.stdout or b""
         raw_text = ""
         for enc in ("utf-8", "gbk", "latin-1"):

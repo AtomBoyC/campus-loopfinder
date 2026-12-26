@@ -45,22 +45,42 @@ jobs:
         shell: pwsh
         run: |
           $p = Start-Process -FilePath "dist\LoopFinder.exe" -ArgumentList "--no-open", "--port", "19876" -PassThru
-          $ok = $false
-          for ($i = 0; $i -lt 25; $i++) {
+          $ready = $false
+          $lastErr = ""
+          for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Seconds 1
             try {
-              $resp = Invoke-RestMethod -Uri "http://127.0.0.1:19876/api/system" -TimeoutSec 2
-              $idx = Invoke-WebRequest -Uri "http://127.0.0.1:19876/" -UseBasicParsing -TimeoutSec 2
-              $js = Invoke-WebRequest -Uri "http://127.0.0.1:19876/static/app.js" -UseBasicParsing -TimeoutSec 2
-              if ($resp.version -and $resp.capabilities.has_scapy -and $idx.StatusCode -eq 200 -and $js.StatusCode -eq 200 -and $idx.Content.Contains("LoopFinder")) {
-                Write-Host "Smoke test OK: version=$($resp.version), has_scapy=$($resp.capabilities.has_scapy), html=$($idx.RawContentLength)B, js=$($js.RawContentLength)B"
-                $ok = $true
+              $html = [string](Invoke-RestMethod -Uri "http://127.0.0.1:19876/" -TimeoutSec 3)
+              if ($html -match "LoopFinder") {
+                $ready = $true
                 break
               }
-            } catch {}
+            } catch {
+              $lastErr = $_.Exception.Message
+            }
+          }
+          $ok = $false
+          if ($ready) {
+            try {
+              $js = [string](Invoke-RestMethod -Uri "http://127.0.0.1:19876/static/app.js" -TimeoutSec 8)
+              $resp = Invoke-RestMethod -Uri "http://127.0.0.1:19876/api/system" -TimeoutSec 15
+              if ($resp.version -and $resp.capabilities.has_scapy -and ($js -match "renderSnapshot")) {
+                Write-Host "Smoke test OK: version=$($resp.version), has_scapy=$($resp.capabilities.has_scapy), html=$($html.Length)B, js=$($js.Length)B"
+                $ok = $true
+              } else {
+                $lastErr = "Unexpected response: version=$($resp.version), has_scapy=$($resp.capabilities.has_scapy), jsLen=$($js.Length)"
+              }
+            } catch {
+              $lastErr = $_.Exception.Message
+            }
           }
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-          if (-not $ok) { throw "LoopFinder.exe smoke test failed (version/scapy/static check)!" }
+          if (-not $ok) {
+            Write-Host "Last error: $lastErr"
+            $logPath = Join-Path $env:APPDATA "LoopFinder\loopfinder.log"
+            if (Test-Path $logPath) { Get-Content $logPath }
+            throw "LoopFinder.exe smoke test failed (version/scapy/static check)!"
+          }
       - name: Package LoopFinder-Windows-x64.zip
         shell: pwsh
         run: |

@@ -24,15 +24,26 @@ def is_admin() -> bool:
     return os.geteuid() == 0
 
 
+_SCAPY_CACHE: Optional[bool] = None
+
+
+def _detect_scapy() -> bool:
+    global _SCAPY_CACHE
+    if _SCAPY_CACHE is not None:
+        return _SCAPY_CACHE
+    try:
+        import scapy.all  # noqa: F401
+
+        _SCAPY_CACHE = True
+    except Exception:
+        _SCAPY_CACHE = False
+    return _SCAPY_CACHE
+
+
 def check_capabilities() -> Dict[str, Any]:
     """Detect available L2 capture backends and privilege status."""
     system = platform.system()
-    has_scapy = False
-    try:
-        import scapy.all  # noqa: F401
-        has_scapy = True
-    except Exception:
-        has_scapy = False
+    has_scapy = _detect_scapy()
 
     has_bpf_access = False
     has_npcap = False
@@ -92,7 +103,12 @@ def check_capabilities() -> Dict[str, Any]:
 
 def _run_cmd(cmd: List[str], timeout: float = 4.0) -> str:
     try:
-        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=timeout)
+        kwargs: Dict[str, Any] = {"stderr": subprocess.DEVNULL, "timeout": timeout}
+        if platform.system() == "Windows":
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if no_win:
+                kwargs["creationflags"] = no_win
+        out = subprocess.check_output(cmd, **kwargs)
         for enc in ("utf-8", "gbk", "cp936", "latin-1"):
             try:
                 return out.decode(enc)
@@ -199,11 +215,12 @@ def _list_macos_interfaces() -> List[Dict[str, Any]]:
 def _list_windows_interfaces() -> List[Dict[str, Any]]:
     interfaces: List[Dict[str, Any]] = []
     ps_script = (
-        "Get-NetAdapter | ForEach-Object { "
-        "$ip = (Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue "
-        "| Select-Object -First 1 -ExpandProperty IPAddress); "
+        "$ips = @{}; "
+        "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { "
+        "if (-not $ips.ContainsKey($_.InterfaceIndex)) { $ips[$_.InterfaceIndex] = $_.IPAddress } }; "
+        "Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { "
         "[PSCustomObject]@{Name=$_.Name; Desc=$_.InterfaceDescription; Mac=$_.MacAddress; "
-        "Status=$_.Status.ToString(); LinkSpeed=$_.LinkSpeed; IP=$ip; Guid=$_.InterfaceGuid} "
+        "Status=$_.Status.ToString(); LinkSpeed=$_.LinkSpeed; IP=$ips[$_.ifIndex]; Guid=$_.InterfaceGuid} "
         "} | ConvertTo-Json -Compress"
     )
     out = _run_cmd(["powershell", "-NoProfile", "-Command", ps_script], timeout=6.0)
