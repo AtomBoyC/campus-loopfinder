@@ -4,7 +4,21 @@ REM 本地将 LoopFinder 打包为 Windows 单文件开袋即食程序 (dist\Loo
 cd /d "%~dp0\.."
 
 python -m pip install --upgrade pyinstaller pywebview scapy pyserial
+if errorlevel 1 (
+    echo [错误] 打包依赖安装失败！
+    exit /b 1
+)
+
 python -m PyInstaller --noconfirm --clean LoopFinder.spec
+if errorlevel 1 (
+    echo [错误] PyInstaller 打包失败！
+    exit /b 1
+)
+
+if not exist "dist\LoopFinder.exe" (
+    echo [错误] 未找到生成的 dist\LoopFinder.exe！
+    exit /b 1
+)
 
 echo.
 echo [完成] Windows 单文件开袋即食版已生成：dist\LoopFinder.exe

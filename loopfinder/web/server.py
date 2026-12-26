@@ -6,12 +6,13 @@ import html
 import json
 import mimetypes
 import os
+import platform
 import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from loopfinder import __app_name__, __version__
 from loopfinder.core.capture import SENSITIVITY_PRESETS, CaptureController
@@ -43,6 +44,7 @@ class AppContext:
         self.capture = CaptureController(self.ledger)
         self.syslog = SyslogRadar(self.ledger)
         self._lock = threading.RLock()
+        self.last_client_seen_ts: float = time.time()
         self.snmp_scans: Dict[str, Dict[str, Any]] = {}
         self.last_snmp_ip: str = ""
         self.last_hop_trace: Optional[Dict[str, Any]] = None
@@ -335,19 +337,73 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
             self.wfile.write(data)
 
         def _read_json(self) -> Dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or "0")
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                raise ValueError("无效的 Content-Length 请求头")
             if length <= 0:
                 return {}
+            if length > 8 * 1024 * 1024:
+                raise ValueError("请求体积过大（上限 8 MB）")
             raw = self.rfile.read(length)
             try:
-                return json.loads(raw.decode("utf-8"))
+                parsed_obj = json.loads(raw.decode("utf-8"))
             except Exception:
+                raise ValueError("请求体不是有效的 UTF-8 JSON")
+            if parsed_obj is None:
                 return {}
+            if not isinstance(parsed_obj, dict):
+                raise ValueError("JSON 请求体必须是对象 (Object)")
+            return parsed_obj
+
+        @staticmethod
+        def _safe_int(val: Any, default: int, lo: Optional[int] = None, hi: Optional[int] = None) -> int:
+            if val is None or val == "":
+                num = default
+            elif isinstance(val, bool):
+                raise ValueError("数值参数格式不正确")
+            else:
+                try:
+                    num = int(val)
+                except (TypeError, ValueError):
+                    raise ValueError(f"整数参数格式不正确: {val!r}")
+            if lo is not None:
+                num = max(lo, num)
+            if hi is not None:
+                num = min(hi, num)
+            return num
+
+        @staticmethod
+        def _safe_float(val: Any, default: float, lo: Optional[float] = None, hi: Optional[float] = None) -> float:
+            if val is None or val == "":
+                num = default
+            elif isinstance(val, bool):
+                raise ValueError("数值参数格式不正确")
+            else:
+                try:
+                    num = float(val)
+                except (TypeError, ValueError):
+                    raise ValueError(f"浮点参数格式不正确: {val!r}")
+            if lo is not None:
+                num = max(lo, num)
+            if hi is not None:
+                num = min(hi, num)
+            return num
 
         def _serve_static(self, rel_path: str) -> None:
-            safe = os.path.normpath(rel_path).lstrip(os.sep)
-            full_path = os.path.join(STATIC_DIR, safe)
-            if not full_path.startswith(STATIC_DIR) or not os.path.isfile(full_path):
+            decoded = unquote(rel_path or "")
+            if "\x00" in decoded:
+                self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+                return
+            rel_clean = decoded.replace("\\", "/").lstrip("/")
+            static_root = os.path.realpath(STATIC_DIR)
+            full_path = os.path.realpath(os.path.join(static_root, rel_clean))
+            try:
+                common = os.path.commonpath([static_root, full_path])
+            except ValueError:
+                common = ""
+            if common != static_root or full_path == static_root or not os.path.isfile(full_path):
                 self.send_error(HTTPStatus.NOT_FOUND, "File not found")
                 return
             ctype, _ = mimetypes.guess_type(full_path)
@@ -374,6 +430,7 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
             self.end_headers()
             try:
                 while True:
+                    app_ctx.last_client_seen_ts = time.time()
                     snap = app_ctx.get_combined_snapshot()
                     msg = f"data: {json.dumps(snap, ensure_ascii=False)}\n\n".encode("utf-8")
                     self.wfile.write(msg)
@@ -385,6 +442,13 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
         def do_GET(self) -> None:
             if not self._is_trusted_request(is_post=False):
                 return self._send_json({"ok": False, "error": "Forbidden: untrusted host"}, status=403)
+            app_ctx.last_client_seen_ts = time.time()
+            try:
+                return self._dispatch_get()
+            except Exception as e:
+                return self._send_json({"ok": False, "error": f"请求处理失败: {e}"}, status=500)
+
+        def _dispatch_get(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
 
@@ -447,12 +511,21 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
             - POST bodies must be application/json, which forces a CORS preflight that we never
               approve, so other sites cannot fire "simple" form/text POSTs at the API.
             """
-            host = (self.headers.get("Host") or "").split(":")[0].strip().lower()
-            if host not in ("127.0.0.1", "localhost", "[::1]"):
+            raw_host = (self.headers.get("Host") or "").strip()
+            if not raw_host:
+                return False
+            try:
+                host = (urlparse(f"http://{raw_host}").hostname or "").lower()
+            except ValueError:
+                return False
+            if host not in ("127.0.0.1", "localhost", "::1"):
                 return False
             origin = (self.headers.get("Origin") or "").strip().lower()
             if origin and origin != "null":
-                o_host = urlparse(origin).hostname or ""
+                try:
+                    o_host = (urlparse(origin).hostname or "").lower()
+                except ValueError:
+                    return False
                 if o_host not in ("127.0.0.1", "localhost", "::1"):
                     return False
             if is_post:
@@ -466,8 +539,15 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
                 return self._send_json({"ok": False, "error": "Forbidden: untrusted origin"}, status=403)
             parsed = urlparse(self.path)
             path = parsed.path
-            body = self._read_json()
+            try:
+                body = self._read_json()
+                return self._dispatch_post(path, body)
+            except ValueError as e:
+                return self._send_json({"ok": False, "error": str(e)}, status=400)
+            except Exception as e:
+                return self._send_json({"ok": False, "error": f"请求处理失败: {e}"}, status=500)
 
+        def _dispatch_post(self, path: str, body: Dict[str, Any]) -> None:
             if path == "/api/system/grant_bpf":
                 res = request_macos_bpf_permission()
                 return self._send_json(res, status=200 if res.get("ok") else 400)
@@ -494,9 +574,15 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
                 res = app_ctx.capture.trigger_dhcp_scan()
                 return self._send_json(res, status=200 if res.get("ok") else 400)
             if path == "/api/capture/trusted_dhcp":
-                ips = body.get("ips") or []
-                if isinstance(ips, str):
-                    ips = [x.strip() for x in ips.replace("，", ",").split(",") if x.strip()]
+                raw_ips = body.get("ips")
+                if raw_ips is None or raw_ips == "":
+                    ips: List[str] = []
+                elif isinstance(raw_ips, str):
+                    ips = [x.strip() for x in raw_ips.replace("，", ",").split(",") if x.strip()]
+                elif isinstance(raw_ips, list):
+                    ips = [str(x).strip() for x in raw_ips if str(x).strip()]
+                else:
+                    raise ValueError("ips 参数必须是字符串或数组")
                 app_ctx.capture.set_trusted_dhcp(ips)
                 return self._send_json({"ok": True, "trusted_dhcp_ips": app_ctx.capture.trusted_dhcp_ips})
             if path == "/api/sim/toggle":
@@ -508,9 +594,9 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
             if path == "/api/snmp/scan":
                 switch_ip = str(body.get("switch_ip") or "").strip()
                 community = str(body.get("community") or "public").strip()
-                snmp_port = int(body.get("port") or 161)
+                snmp_port = self._safe_int(body.get("port"), 161, lo=1, hi=65535)
                 snmp_ver = str(body.get("snmp_version") or "2c").strip()
-                interval = max(1.0, min(8.0, float(body.get("sample_interval") or 2.5)))
+                interval = self._safe_float(body.get("sample_interval"), 2.5, lo=1.0, hi=8.0)
                 simulate = bool(body.get("simulate", False))
                 if not switch_ip and not simulate:
                     return self._send_json({"ok": False, "error": "请输入交换机管理 IP"}, status=400)
@@ -531,7 +617,7 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
             if path == "/api/snmp/batch_scan":
                 building = str(body.get("building") or "").strip()
                 simulate = bool(body.get("simulate", False))
-                interval = max(1.0, min(6.0, float(body.get("sample_interval") or 2.0)))
+                interval = self._safe_float(body.get("sample_interval"), 2.0, lo=1.0, hi=6.0)
                 targets = app_ctx.inventory.list_switches(building=building)
                 if not targets and simulate:
                     targets = [dict(x) for x in DEFAULT_SAMPLE_SWITCHES]
@@ -545,11 +631,14 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
                 res["history"] = app_ctx.get_snmp_history()
                 return self._send_json(res)
             if path == "/api/snmp/trace_hops":
-                start_ip = str(body.get("start_ip") or "").strip() or "10.10.0.1"
+                simulate = bool(body.get("simulate", False))
+                raw_start = str(body.get("start_ip") or "").strip()
+                if not raw_start and not simulate:
+                    return self._send_json({"ok": False, "error": "请输入起点核心/汇聚交换机管理 IP"}, status=400)
+                start_ip = raw_start or "10.10.0.1"
                 community = str(body.get("community") or "public").strip()
                 snmp_ver = str(body.get("snmp_version") or "2c").strip()
                 target_mac = str(body.get("target_mac") or "").strip()
-                simulate = bool(body.get("simulate", False))
                 res = trace_loop_hops(
                     start_ip=start_ip,
                     ledger=app_ctx.ledger,
@@ -574,11 +663,8 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
                     return self._send_json({"ok": False, "error": "请先扫描至少一台弱电间交换机后再反查 MAC"}, status=400)
                 return self._send_json({"ok": True, **lookup_mac_in_scan(scan, mac)})
             if path == "/api/inventory/upsert":
-                try:
-                    items = app_ctx.inventory.upsert(body)
-                    return self._send_json({"ok": True, "switches": items})
-                except Exception as e:
-                    return self._send_json({"ok": False, "error": str(e)}, status=400)
+                items = app_ctx.inventory.upsert(body)
+                return self._send_json({"ok": True, "switches": items})
             if path == "/api/inventory/delete":
                 items = app_ctx.inventory.delete(str(body.get("ip") or ""))
                 return self._send_json({"ok": True, "switches": items})
@@ -589,7 +675,8 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
                 cnt = app_ctx.inventory.import_csv_text(str(body.get("csv_text") or ""), replace=bool(body.get("replace", False)))
                 return self._send_json({"ok": True, "imported": cnt, "switches": app_ctx.inventory.list_switches()})
             if path == "/api/syslog/start":
-                res = app_ctx.syslog.start(port=int(body.get("port") or 1514), bind_host=str(body.get("bind_host") or "0.0.0.0"))
+                port_num = self._safe_int(body.get("port"), 1514, lo=1, hi=65535)
+                res = app_ctx.syslog.start(port=port_num, bind_host=str(body.get("bind_host") or "0.0.0.0"))
                 return self._send_json(res, status=200 if res.get("ok") else 400)
             if path == "/api/syslog/stop":
                 app_ctx.syslog.stop()
@@ -601,25 +688,32 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
                 res = app_ctx.syslog.inject_demo_alert()
                 return self._send_json(res)
             if path == "/api/l3/trace":
+                simulate = bool(body.get("simulate", False))
+                target = str(body.get("target") or "").strip()
+                if not target and simulate:
+                    target = "10.20.1.1"
+                max_hops = self._safe_int(body.get("max_hops"), 16, lo=4, hi=30)
                 res = run_l3_loop_trace(
-                    target=str(body.get("target") or "").strip(),
-                    max_hops=int(body.get("max_hops") or 16),
-                    simulate=bool(body.get("simulate", False)),
+                    target=target,
+                    max_hops=max_hops,
+                    simulate=simulate,
                 )
                 if res.get("ok"):
                     with app_ctx._lock:
                         app_ctx.last_l3_trace = res
                 return self._send_json(res, status=200 if res.get("ok") else 400)
             if path == "/api/console/inspect":
+                baud = self._safe_int(body.get("baudrate"), 9600, lo=1200, hi=921600)
+                c_interval = self._safe_float(body.get("sample_interval"), 3.0, lo=2.0, hi=8.0)
                 res = inspect_switch_console(
                     device=str(body.get("device") or "").strip(),
-                    baudrate=int(body.get("baudrate") or 9600),
+                    baudrate=baud,
                     vendor=str(body.get("vendor") or "auto").strip(),
                     username=str(body.get("username") or "").strip(),
                     password=str(body.get("password") or ""),
                     enable_password=str(body.get("enable_password") or ""),
                     switch_ip=str(body.get("switch_ip") or "").strip(),
-                    sample_interval=float(body.get("sample_interval") or 3.0),
+                    sample_interval=c_interval,
                     ledger=app_ctx.ledger,
                     simulate=bool(body.get("simulate", False)),
                 )
@@ -633,11 +727,8 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
                 parsed = parse_switch_cli_output(raw_text, switch_ip=sw_ip, ledger=app_ctx.ledger)
                 return self._send_json({"ok": True, "parsed": parsed})
             if path == "/api/ledger/upsert":
-                try:
-                    entries = app_ctx.ledger.upsert(body)
-                    return self._send_json({"ok": True, "entries": entries})
-                except Exception as e:
-                    return self._send_json({"ok": False, "error": str(e)}, status=400)
+                entries = app_ctx.ledger.upsert(body)
+                return self._send_json({"ok": True, "entries": entries})
             if path == "/api/ledger/delete":
                 entries = app_ctx.ledger.delete(str(body.get("switch_ip") or ""), str(body.get("port") or ""))
                 return self._send_json({"ok": True, "entries": entries})
@@ -653,7 +744,9 @@ def create_server(host: str = "127.0.0.1", port: int = 0, ctx: Optional[AppConte
             self._send_json({"error": "Not found"}, status=404)
 
     class ReusableThreadingHTTPServer(ThreadingHTTPServer):
-        allow_reuse_address = True
+        # On Windows, SO_REUSEADDR allows two processes to bind the same TCP port simultaneously,
+        # breaking port-busy detection and single-instance behavior.
+        allow_reuse_address = platform.system() != "Windows"
         daemon_threads = True
 
     server = ReusableThreadingHTTPServer((host, port), RequestHandler)

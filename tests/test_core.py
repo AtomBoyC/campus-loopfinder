@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
+import shutil
 import socket
 import struct
 import tempfile
@@ -51,6 +53,28 @@ from loopfinder.core.cli_parser import SAMPLE_CLI_OUTPUT, parse_switch_cli_outpu
 from loopfinder.core.syslog_listener import SyslogRadar
 from loopfinder.data.oui_vendors import lookup_mac_vendor, normalize_mac
 from loopfinder.web.server import AppContext, create_server
+
+
+_TEST_DATA_TMPDIR: str = ""
+_ORIG_DATA_DIR_ENV = None
+
+
+def setUpModule() -> None:
+    """Isolate tests from the user's real ~/.loopfinder / %APPDATA%\\LoopFinder directory."""
+    global _TEST_DATA_TMPDIR, _ORIG_DATA_DIR_ENV
+    _ORIG_DATA_DIR_ENV = os.environ.get("LOOPFINDER_DATA_DIR")
+    _TEST_DATA_TMPDIR = tempfile.mkdtemp(prefix="loopfinder_test_data_")
+    os.environ["LOOPFINDER_DATA_DIR"] = _TEST_DATA_TMPDIR
+
+
+def tearDownModule() -> None:
+    global _TEST_DATA_TMPDIR
+    if _ORIG_DATA_DIR_ENV is None:
+        os.environ.pop("LOOPFINDER_DATA_DIR", None)
+    else:
+        os.environ["LOOPFINDER_DATA_DIR"] = _ORIG_DATA_DIR_ENV
+    if _TEST_DATA_TMPDIR and os.path.isdir(_TEST_DATA_TMPDIR):
+        shutil.rmtree(_TEST_DATA_TMPDIR, ignore_errors=True)
 
 
 class TestPacketParser(unittest.TestCase):
@@ -207,8 +231,9 @@ class TestSnmpBerAndMockSwitch(unittest.TestCase):
             res = client.get(["1.3.6.1.2.1.1.5.0"])
             self.assertEqual(res.get("1.3.6.1.2.1.1.5.0"), b"TEST-SW-01")
         except TimeoutError as e:
-            if "Operation not permitted" not in str(e):
-                raise
+            if "Operation not permitted" in str(e):
+                self.skipTest("Sandbox blocks loopback UDP sendto")
+            raise
 
     def test_simulated_snmp_and_mac_lookup(self) -> None:
         scan = scan_switch_snmp("10.10.1.1", simulate=True)
@@ -294,7 +319,7 @@ class TestSimulationAndHttpApi(unittest.TestCase):
             try:
                 code, raw = http_req("GET", "/api/system")
             except PermissionError:
-                return
+                self.skipTest("Sandbox blocks loopback TCP connect (in-process checks passed)")
 
             self.assertEqual(code, 200)
             sys_info = json.loads(raw)
@@ -655,11 +680,197 @@ Interface : GigabitEthernet 0/1
             ctrl2 = CaptureController(ledger, settings_path=settings_file)
             self.assertEqual(ctrl2.trusted_dhcp_ips, ["192.168.3.1"])
 
-            # Simulation mode still trusts simulated campus 10.10.1.1 even with empty user list
+            # Simulation mode still trusts simulated campus 10.10.1.1 even when user whitelisted 192.168.1.1!
             ctrl3 = CaptureController(ledger, settings_path=os.path.join(d, "empty.json"))
+            ctrl3.set_trusted_dhcp(["192.168.1.1"])
             ctrl3.backend = "simulation"
             self.assertTrue(ctrl3._is_dhcp_trusted("10.10.1.1"))
             self.assertFalse(ctrl3._is_dhcp_trusted("192.168.1.1"))
+
+    def test_v232_static_path_traversal_and_input_validation(self) -> None:
+        server, ctx = create_server(host="127.0.0.1", port=0)
+        try:
+            H = server.RequestHandlerClass
+
+            def run_static(rel: str) -> bytes:
+                h = H.__new__(H)
+                h.wfile = io.BytesIO()
+                h.request_version = "HTTP/1.1"
+                h.requestline = f"GET /static/{rel} HTTP/1.1"
+                h.command = "GET"
+                h.client_address = ("127.0.0.1", 0)
+                h.close_connection = True
+                h._headers_buffer = []
+                h._serve_static(rel)
+                return h.wfile.getvalue()
+
+            # Legitimate static assets succeed
+            ok_resp = run_static("index.html")
+            self.assertIn(b"200 OK", ok_resp[:40])
+            self.assertIn(b"LoopFinder", ok_resp)
+
+            # All path traversal variants must be blocked with 404
+            for attack in (
+                "../../../../../../../../etc/hosts",
+                "..%2f..%2f..%2f..%2f..%2fetc%2fhosts",
+                "..\\..\\..\\..\\Windows\\win.ini",
+                "index.html\x00.txt",
+                "",
+            ):
+                blocked = run_static(attack)
+                self.assertIn(b"404", blocked[:40], msg=f"Traversal was not blocked: {attack!r}")
+                self.assertNotIn(b"127.0.0.1\tlocalhost", blocked)
+
+            # IPv6 loopback Host [::1]:18765 must pass _is_trusted_request
+            h_v6 = H.__new__(H)
+            h_v6.headers = {"Host": "[::1]:18765", "Content-Type": "application/json"}
+            self.assertTrue(h_v6._is_trusted_request(is_post=True))
+
+            # Malformed POST bodies and empty real-mode IPs must return clean 400 JSON without crashing
+            def run_post(path: str, raw_body: bytes, content_len: str | None = None) -> tuple[bytes, dict]:
+                hp = H.__new__(hp_cls := H)
+                hp.path = path
+                hp.headers = {
+                    "Host": "127.0.0.1:18765",
+                    "Content-Type": "application/json",
+                    "Content-Length": content_len if content_len is not None else str(len(raw_body)),
+                }
+                hp.rfile = io.BytesIO(raw_body)
+                hp.wfile = io.BytesIO()
+                hp.request_version = "HTTP/1.1"
+                hp.requestline = f"POST {path} HTTP/1.1"
+                hp.command = "POST"
+                hp.client_address = ("127.0.0.1", 0)
+                hp.close_connection = True
+                hp._headers_buffer = []
+                hp_cls.do_POST(hp)
+                raw_out = hp.wfile.getvalue()
+                head, body_b = raw_out.split(b"\r\n\r\n", 1)
+                return head, json.loads(body_b.decode("utf-8"))
+
+            for bad_path, bad_payload, bad_clen in (
+                ("/api/snmp/scan", b"[]", None),
+                ("/api/snmp/scan", b'{"port":"not_a_num","switch_ip":"10.0.0.1"}', None),
+                ("/api/snmp/scan", b"{}", "abc"),
+                ("/api/snmp/scan", b'{"simulate":false,"switch_ip":""}', None),
+                ("/api/snmp/trace_hops", b'{"simulate":false,"start_ip":""}', None),
+                ("/api/l3/trace", b'{"simulate":false,"target":""}', None),
+                ("/api/capture/trusted_dhcp", b'{"ips":12345}', None),
+            ):
+                head, payload = run_post(bad_path, bad_payload, bad_clen)
+                self.assertIn(b"400", head, msg=f"Expected 400 for {bad_path} {bad_payload!r}")
+                self.assertFalse(payload.get("ok", True))
+        finally:
+            ctx.capture.stop()
+            ctx.syslog.stop()
+            server.server_close()
+
+    def test_v232_passive_zero_packet_probe_mac_and_router_regex(self) -> None:
+        from loopfinder.core.rogue_router import _match_model_hint
+
+        # 1. Body CSS/JS tokens like fastclick.js or alert-danger must never false-match FAST or ASUS
+        self.assertEqual(_match_model_hint("", '<script src="fastclick.js"></script><div class="alert-danger">breakfast</div>'), "")
+        self.assertIn("TP-LINK", _match_model_hint("TL-WR886N", ""))
+        self.assertIn("ASUS", _match_model_hint("ASUS Router RT-AX86U", ""))
+
+        # 2. Passive mode must strictly send zero packets (no HTTP probes, no DHCPDISCOVER, no L2 probe)
+        with tempfile.TemporaryDirectory() as d:
+            ledger = PortLedger(storage_path=os.path.join(d, "l.json"))
+            ctrl = CaptureController(ledger, settings_path=os.path.join(d, "s.json"))
+            probed_ips = []
+            ctrl._probe_rogue_http_async = lambda ip, is_sim: probed_ips.append(ip)  # type: ignore
+
+            ctrl.running = True
+            ctrl.backend = "mac_bpf"
+            ctrl.probe_mode = "passive"
+            ctrl.interface_mac = "3C:22:FB:11:22:33"
+
+            # Real NIC uses its own MAC instead of random 02:4C:4F... to avoid port-security violations
+            self.assertEqual(ctrl._effective_probe_mac(), "3C:22:FB:11:22:33")
+
+            # Manual active triggers refused in passive mode
+            self.assertFalse(ctrl.trigger_dhcp_scan()["ok"])
+            self.assertFalse(ctrl.send_single_probe()["ok"])
+
+            # Passive ARP and DHCP Offer in passive mode still detect rogue router, WITHOUT probing HTTP!
+            now = time.time()
+            ctrl._ingest_raw_frame(_build_sim_arp_frame("64:09:80:AA:BB:CC", "192.168.31.1", "192.168.31.1"), now)
+            ctrl._ingest_raw_frame(
+                _build_sim_dhcp_offer("D8:0D:17:6A:3B:9C", "192.168.1.1", "192.168.1.105", "192.168.1.1"),
+                now + 0.1,
+            )
+            self.assertEqual(probed_ips, [])
+            self.assertEqual(len(ctrl.get_snapshot()["dhcp_servers"]), 2)
+
+            # Stale rogue DHCP servers older than ROGUE_ACTIVE_TTL_SEC stop keeping status in WARNING
+            for srv in ctrl._dhcp_servers.values():
+                srv["last_seen"] = now - 300.0
+            ctrl._recompute_status_from_latest()
+            self.assertEqual(ctrl.get_snapshot()["status"], "NORMAL")
+
+    def test_v232_snmp_console_cli_and_ledger_precision(self) -> None:
+        from loopfinder.core.snmp import _counter_delta
+
+        # 1. SNMP _counter_delta rejects mismatched 64/32-bit tables and counter resets, accepts real 32-bit wrap
+        self.assertEqual(_counter_delta(1000, 5, is_64=True, src1="hc", src2="32"), 0)
+        self.assertEqual(_counter_delta(1000, 5, is_64=True, src1="hc", src2="hc"), 0)
+        self.assertEqual(_counter_delta(4_000_000_000, 10, is_64=False, src1="32", src2="32"), 294_967_306)
+        self.assertEqual(_counter_delta(0xFFFFFFF0, 0x00000020, is_64=False, src1="32", src2="32"), 48)
+
+        # 2. Console missing-first-sample port must not turn lifetime counter into million-pps storm,
+        #    GE1/0/1 must not substring-match GE1/0/14, and Huawei GigabitEthernet0/0/14 matches GE0/0/14
+        self.assertEqual(parse_single_huawei_interface_bcast("GigabitEthernet0/0/14 current state : UP"), (None, None))
+        s1 = {"GigabitEthernet1/0/1": {"port": "GigabitEthernet1/0/1", "broadcast": 5000}}
+        s2 = {
+            "GigabitEthernet1/0/1": {"port": "GigabitEthernet1/0/1", "broadcast": 5006},
+            "GigabitEthernet1/0/14": {"port": "GigabitEthernet1/0/14", "broadcast": 18_451_330},
+        }
+        lldp_map = parse_lldp_brief(
+            "Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID\n"
+            "SW-Floor3-East   Gig 1/0/14        150        S I         WS-C2960  Gig 0/24\n"
+            "CORE-Cisco-9500-LongName\n"
+            "                 Ten 1/0/1         140        R S I       C9500     Ten 1/1/1\n"
+        )
+        self.assertEqual(lldp_map["Gig1/0/14"]["remote_sys"], "SW-Floor3-East")
+        self.assertEqual(lldp_map["Ten1/0/1"]["remote_sys"], "CORE-Cisco-9500-LongName")
+
+        ranked = compute_counter_deltas(
+            snap1=s1,
+            snap2=s2,
+            dt=3.0,
+            lldp_map=lldp_map,
+            flap_ports={"GE1/0/14"},
+            switch_ip="",
+            ledger=PortLedger(),
+        )
+        by_port = {r["port"]: r for r in ranked}
+        # Port 14 missed sample 1 -> 0.0 pps (NOT 6M pps!), yet still normalized-matches GE1/0/14 flap & Gig1/0/14 CDP!
+        self.assertEqual(by_port["GigabitEthernet1/0/14"]["in_broadcast_pps"], 0.0)
+        self.assertTrue(by_port["GigabitEthernet1/0/14"]["is_flapping"])
+        self.assertEqual(by_port["GigabitEthernet1/0/14"]["lldp_neighbor"]["remote_sys"], "SW-Floor3-East")
+        # Port 1 must NOT substring-match GE1/0/14!
+        self.assertFalse(by_port["GigabitEthernet1/0/1"]["is_flapping"])
+
+        # 3. CLI / Syslog parser skips command echoes, headers, config lines, and recovery logs
+        noisy_cli = "\n".join([
+            ">>> show rldp",
+            "rldp state : enable",
+            "<HW-SW> display loopback-detect",
+            "Port       VLAN   Status   Action   Detected-Loop",
+            "Nov 21 10:20:00 HW-SW %LBDT/4/LOOP_RESUME: Loopback recovered on GigabitEthernet0/0/14.",
+        ])
+        parsed_noise = parse_switch_cli_output(noisy_cli)
+        self.assertEqual(parsed_noise["finding_count"], 0)
+
+        # 4. PortLedger does not cross-match XGE0/0/1 to GE0/0/1's room, while bare numeric entry still matches
+        with tempfile.TemporaryDirectory() as d:
+            lg = PortLedger(storage_path=os.path.join(d, "lg.json"))
+            lg.upsert({"switch_ip": "10.1.1.1", "port": "GE0/0/1", "room": "301教研室"})
+            lg.upsert({"switch_ip": "10.1.1.1", "port": "0/0/18", "room": "318实验室"})
+            self.assertIn("301教研室", lg.format_location("10.1.1.1", "GigabitEthernet0/0/1"))
+            self.assertEqual(lg.format_location("10.1.1.1", "XGigabitEthernet0/0/1"), "")
+            self.assertEqual(lg.format_location("10.1.1.1", "Te0/0/1"), "")
+            self.assertIn("318实验室", lg.format_location("10.1.1.1", "GE0/0/18"))
 
 
 if __name__ == "__main__":

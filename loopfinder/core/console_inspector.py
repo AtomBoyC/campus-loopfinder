@@ -30,7 +30,7 @@ import subprocess
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from loopfinder.core.ledger import PortLedger
+from loopfinder.core.ledger import PortLedger, normalize_port_name
 from loopfinder.core.cli_parser import parse_switch_cli_output
 
 
@@ -389,11 +389,15 @@ def _parse_counter_blocks(clean: str) -> Dict[str, Dict[str, Any]]:
     return {k: v for k, v in ports.items() if v["broadcast"] or v["multicast"] or v["total"]}
 
 
-def parse_single_huawei_interface_bcast(raw_text: str) -> Tuple[int, int]:
-    """Extract (inbound_broadcast_pkts, outbound_broadcast_pkts) from Huawei `display interface` output."""
+def parse_single_huawei_interface_bcast(raw_text: str) -> Tuple[Optional[int], Optional[int]]:
+    """Extract (inbound_broadcast_pkts, outbound_broadcast_pkts) from Huawei `display interface` output.
+
+    Returns `None` for any direction whose `Broadcast:` counter line was not present in the output
+    (e.g. truncated serial read), so callers never mistake a missing read for counter=0.
+    """
     clean = _clean_cli(raw_text)
-    in_bcast = 0
-    out_bcast = 0
+    in_bcast: Optional[int] = None
+    out_bcast: Optional[int] = None
     section = ""
     for line in clean.splitlines():
         low = line.lower()
@@ -411,26 +415,48 @@ def parse_single_huawei_interface_bcast(raw_text: str) -> Tuple[int, int]:
     return in_bcast, out_bcast
 
 
+_SPLIT_PORT_RE = re.compile(
+    r"\b(Ten-?GigabitEthernet|XGigabitEthernet|GigabitEthernet|FastEthernet|Ethernet|Gig|Ten|Fas|Eth|Gi|Fa|Te|GE|XGE)"
+    r"\s+(\d+(?:/\d+){1,3})\b",
+    re.IGNORECASE,
+)
+
+
 def parse_lldp_brief(raw_text: str) -> Dict[str, Dict[str, str]]:
     """Parse LLDP/CDP neighbor brief tables across Huawei/H3C/Ruijie/Cisco into {local_port: {remote_sys, remote_port}}."""
     clean = _clean_cli(raw_text)
     neighbors: Dict[str, Dict[str, str]] = {}
     port_tok_re = re.compile(
-        r"^(?:(?:Ten-?|X)?GigabitEthernet|FastEthernet|Ethernet|GE|XGE|Gi|Fa|Te|Eth)\s*\d+(?:/\d+){1,3}$",
+        r"^(?:(?:Ten-?|X)?GigabitEthernet|FastEthernet|Ethernet|GE|XGE|Gig|Ten|Fas|Gi|Fa|Te|Eth)\s*\d+(?:/\d+){1,3}$",
         re.IGNORECASE,
     )
     mac_tok_re = re.compile(
         r"^(?:[0-9a-fA-F]{4}[-.][0-9a-fA-F]{4}[-.][0-9a-fA-F]{4}|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})$"
     )
-    for line in clean.splitlines():
-        s = line.strip()
-        if not s or s.startswith("-") or "local" in s.lower() or "device id" in s.lower():
+    pending_cdp_dev = ""
+    for raw_line in clean.splitlines():
+        s_collapsed = _SPLIT_PORT_RE.sub(r"\1\2", raw_line).strip()
+        if not s_collapsed or s_collapsed.startswith("-"):
             continue
-        parts = s.split()
+        low_s = s_collapsed.lower()
+        if "local" in low_s or "device id" in low_s or low_s.startswith("capability codes"):
+            pending_cdp_dev = ""
+            continue
+        parts = s_collapsed.split()
+        # Cisco CDP wraps long Device ID onto its own line, followed by indented `Gig1/0/1 150 ... Gig0/24`
+        if len(parts) == 1 and not port_tok_re.match(parts[0]) and not parts[0].startswith(("<", "[")):
+            pending_cdp_dev = parts[0]
+            continue
         if len(parts) < 3:
+            pending_cdp_dev = ""
             continue
         if port_tok_re.match(parts[0]):
             local_p = parts[0]
+            if pending_cdp_dev and parts[1].isdigit() and port_tok_re.match(parts[-1]):
+                neighbors[local_p] = {"remote_sys": pending_cdp_dev, "remote_port": parts[-1]}
+                pending_cdp_dev = ""
+                continue
+            pending_cdp_dev = ""
             if mac_tok_re.match(parts[1]) and len(parts) >= 4:
                 # H3C Comware: LocalIntf  ChassisMAC  RemotePort  SystemName
                 rem_port = parts[2]
@@ -445,8 +471,11 @@ def parse_lldp_brief(raw_text: str) -> Dict[str, Dict[str, str]]:
                 rem_port = parts[2]
             neighbors[local_p] = {"remote_sys": rem_sys, "remote_port": rem_port}
         elif port_tok_re.match(parts[1]) and len(parts) >= 4:
+            pending_cdp_dev = ""
             # Cisco / Ruijie: DeviceID  LocalIntf  Holdt  [Cap...]  PortID
             neighbors[parts[1]] = {"remote_sys": parts[0], "remote_port": parts[-1]}
+        else:
+            pending_cdp_dev = ""
     return neighbors
 
 
@@ -462,25 +491,76 @@ def compute_counter_deltas(
 ) -> List[Dict[str, Any]]:
     """Compute per-port inbound broadcast PPS delta and rank the exact broadcast source port(s)."""
     dt = max(0.5, dt)
-    all_ports = sorted(set(snap1.keys()) | set(snap2.keys()))
+
+    # Index everything by canonical normalized port name while preserving readable display names
+    display_names: Dict[str, str] = {}
+    s1_by_norm: Dict[str, Dict[str, Any]] = {}
+    s2_by_norm: Dict[str, Dict[str, Any]] = {}
+    brief_by_norm: Dict[str, Dict[str, Any]] = {}
+    lldp_by_norm: Dict[str, Dict[str, str]] = {}
+
+    for k, v in (brief_map or {}).items():
+        nk = normalize_port_name(k)
+        if nk:
+            display_names.setdefault(nk, k)
+            brief_by_norm[nk] = v
+    for k, v in snap1.items():
+        nk = normalize_port_name(k)
+        if nk:
+            display_names.setdefault(nk, k)
+            s1_by_norm[nk] = v
+    for k, v in snap2.items():
+        nk = normalize_port_name(k)
+        if nk:
+            display_names.setdefault(nk, k)
+            s2_by_norm[nk] = v
+    for k, v in lldp_map.items():
+        nk = normalize_port_name(k)
+        if nk:
+            lldp_by_norm[nk] = v
+    norm_flap_ports = {normalize_port_name(fp) for fp in flap_ports if fp}
+
+    all_norm_ports = sorted(set(s1_by_norm.keys()) | set(s2_by_norm.keys()) | set(brief_by_norm.keys()))
     rows: List[Dict[str, Any]] = []
 
-    for pname in all_ports:
-        c1 = snap1.get(pname, {})
-        c2 = snap2.get(pname, {})
-        b_delta = max(0, int(c2.get("broadcast", 0)) - int(c1.get("broadcast", 0)))
-        m_delta = max(0, int(c2.get("multicast", 0)) - int(c1.get("multicast", 0)))
-        t_delta = max(0, int(c2.get("total", 0)) - int(c1.get("total", 0)))
-        e_delta = max(0, int(c2.get("errors", 0)) - int(c1.get("errors", 0)))
+    for nk in all_norm_ports:
+        pname = display_names.get(nk, nk)
+        c1 = s1_by_norm.get(nk)
+        c2 = s2_by_norm.get(nk)
+
+        # Only compute delta when BOTH samples parsed valid numeric counters;
+        # otherwise a truncated sample 1 would turn lifetime counter total into a fake multi-million-pps storm!
+        has_both_bcast = (
+            c1 is not None
+            and c2 is not None
+            and c1.get("broadcast") is not None
+            and c2.get("broadcast") is not None
+        )
+        if has_both_bcast:
+            b1, b2 = int(c1["broadcast"]), int(c2["broadcast"])
+            b_delta = (b2 - b1) if b2 >= b1 else 0
+            m1, m2 = c1.get("multicast"), c2.get("multicast")
+            m_delta = max(0, int(m2) - int(m1)) if (m1 is not None and m2 is not None and int(m2) >= int(m1)) else 0
+            t1_v, t2_v = c1.get("total"), c2.get("total")
+            t_delta = max(0, int(t2_v) - int(t1_v)) if (t1_v is not None and t2_v is not None and int(t2_v) >= int(t1_v)) else 0
+            e1_v, e2_v = c1.get("errors"), c2.get("errors")
+            e_delta = max(0, int(e2_v) - int(e1_v)) if (e1_v is not None and e2_v is not None and int(e2_v) >= int(e1_v)) else 0
+        else:
+            b_delta = 0
+            m_delta = 0
+            t_delta = 0
+            e_delta = 0
+
         in_bcast_pps = round(b_delta / dt, 1)
         in_mcast_pps = round(m_delta / dt, 1)
         in_total_pps = round(t_delta / dt, 1)
 
-        brief = (brief_map or {}).get(pname, {})
-        in_uti = float(brief.get("in_uti_pct", c2.get("in_uti_pct", 0.0)))
-        out_uti = float(brief.get("out_uti_pct", c2.get("out_uti_pct", 0.0)))
-        is_flapping = any(pname.lower() in fp.lower() or fp.lower() in pname.lower() for fp in flap_ports)
-        lldp = lldp_map.get(pname)
+        brief = brief_by_norm.get(nk, {})
+        c_ref = c2 or c1 or {}
+        in_uti = float(brief.get("in_uti_pct", c_ref.get("in_uti_pct", 0.0)))
+        out_uti = float(brief.get("out_uti_pct", c_ref.get("out_uti_pct", 0.0)))
+        is_flapping = nk in norm_flap_ports
+        lldp = lldp_by_norm.get(nk)
         loc = ledger.format_location(switch_ip, pname) if switch_ip else ""
 
         score = 0
@@ -552,8 +632,11 @@ def _send_and_read(
         if chunk:
             buf += chunk
             t_last = time.time()
-            low_tail = buf[-60:].lower()
-            if "more" in low_tail and ("--" in low_tail or "press" in low_tail):
+            low_tail = buf[-80:].lower()
+            if (
+                ("more" in low_tail and ("--" in low_tail or "press" in low_tail))
+                or "press any key to continue" in low_tail
+            ):
                 ser.write(" ")
                 continue
             if _PROMPT_RE.search(_clean_cli(buf)):
@@ -746,7 +829,7 @@ def inspect_switch_console(
             _send_and_read(ser, "screen-length 0 temporary", wait_idle=0.3, max_wait=1.8)
         elif vkey == "h3c":
             _send_and_read(ser, "screen-length disable", wait_idle=0.3, max_wait=1.8)
-        elif vkey in ("ruijie", "cisco"):
+        elif vkey in ("ruijie", "cisco", "tplink"):
             _send_and_read(ser, "terminal length 0", wait_idle=0.3, max_wait=1.8)
 
         # 3. Collect MAC Flapping / Loopback / LLDP diagnostics
@@ -770,7 +853,7 @@ def inspect_switch_console(
 
         for cmd in diag_cmds:
             out = _send_and_read(ser, cmd, wait_idle=0.55, max_wait=5.0)
-            log_chunks.append(f">>> {cmd}\n{out}")
+            log_chunks.append(out)
             transcript.append(f">>> {cmd}\n{out}")
 
         lldp_text = _send_and_read(ser, lldp_cmd, wait_idle=0.55, max_wait=4.0)
@@ -790,25 +873,41 @@ def inspect_switch_console(
             brief_out = _send_and_read(ser, "display interface brief", wait_idle=0.6, max_wait=6.0)
             transcript.append(f">>> display interface brief\n{brief_out}")
             brief_map = parse_counters_table(brief_out)
+            brief_by_norm = {normalize_port_name(k): k for k in brief_map.keys()}
             # Pick top 4 active ports by inbound utilization + any flapping ports for exact broadcast delta
             candidates = sorted(
                 [p for p in brief_map.values() if p.get("status") == "up"],
                 key=lambda x: (-x.get("in_uti_pct", 0.0), -x.get("in_errors", 0)),
             )
-            hot_names = [p["port"] for p in candidates[:4]]
+            hot_names: List[str] = []
+            hot_norms = set()
+            for p in candidates[:4]:
+                nk = normalize_port_name(p["port"])
+                if nk and nk not in hot_norms:
+                    hot_norms.add(nk)
+                    hot_names.append(p["port"])
             for fp in flap_ports:
-                if fp not in hot_names and len(hot_names) < 6:
-                    hot_names.append(fp)
+                nk = normalize_port_name(fp)
+                if nk and nk not in hot_norms and len(hot_names) < 6:
+                    hot_norms.add(nk)
+                    hot_names.append(brief_by_norm.get(nk, fp))
 
             t1 = time.time()
             for pname in hot_names:
                 d1 = _send_and_read(ser, f"display interface {pname}", wait_idle=0.45, max_wait=3.5)
                 in_b, _ = parse_single_huawei_interface_bcast(d1)
-                snap1[pname] = {"port": pname, "broadcast": in_b, "multicast": 0, "total": in_b, "errors": brief_map.get(pname, {}).get("in_errors", 0)}
-            # Keep non-probed up ports in table with brief utilization
+                if in_b is not None:
+                    snap1[pname] = {
+                        "port": pname,
+                        "broadcast": in_b,
+                        "multicast": 0,
+                        "total": in_b,
+                        "errors": brief_map.get(pname, {}).get("in_errors", 0),
+                    }
+            # Keep non-probed up ports in table with brief utilization (broadcast=None so no fake delta)
             for pname, binfo in brief_map.items():
-                if pname not in snap1 and binfo.get("status") == "up":
-                    snap1[pname] = {"port": pname, "broadcast": 0, "multicast": 0, "total": 0, "errors": binfo.get("in_errors", 0)}
+                if normalize_port_name(pname) not in hot_norms and binfo.get("status") == "up":
+                    snap1[pname] = {"port": pname, "broadcast": None, "errors": binfo.get("in_errors", 0)}
 
             rem = interval - (time.time() - t1)
             if rem > 0.2:
@@ -818,10 +917,17 @@ def inspect_switch_console(
             for pname in hot_names:
                 d2 = _send_and_read(ser, f"display interface {pname}", wait_idle=0.45, max_wait=3.5)
                 in_b, _ = parse_single_huawei_interface_bcast(d2)
-                snap2[pname] = {"port": pname, "broadcast": in_b, "multicast": 0, "total": in_b, "errors": brief_map.get(pname, {}).get("in_errors", 0)}
+                if in_b is not None:
+                    snap2[pname] = {
+                        "port": pname,
+                        "broadcast": in_b,
+                        "multicast": 0,
+                        "total": in_b,
+                        "errors": brief_map.get(pname, {}).get("in_errors", 0),
+                    }
             for pname, binfo in brief_map.items():
-                if pname not in snap2 and binfo.get("status") == "up":
-                    snap2[pname] = {"port": pname, "broadcast": 0, "multicast": 0, "total": 0, "errors": binfo.get("in_errors", 0)}
+                if normalize_port_name(pname) not in hot_norms and binfo.get("status") == "up":
+                    snap2[pname] = {"port": pname, "broadcast": None, "errors": binfo.get("in_errors", 0)}
             dt = max(0.5, t2 - t1)
         else:
             counter_cmd = {

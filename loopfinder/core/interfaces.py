@@ -301,15 +301,19 @@ def _list_linux_interfaces() -> List[Dict[str, Any]]:
 
 
 def request_macos_bpf_permission() -> Dict[str, Any]:
-    """Prompt macOS graphical administrator dialog to grant /dev/bpf* rw access to current user's group.
+    """Prompt macOS graphical administrator dialog to grant /dev/bpf* rw access to the current user only.
 
-    Uses the same group-permission model as Wireshark's official ChmodBPF helper so
-    beginners using the double-click .app never need to open Terminal or type sudo.
+    Restricts ownership to `<current_uid>:wheel` with mode `0660` so other standard accounts
+    in the `staff` group cannot sniff or inject packets, while taking effect immediately in
+    the running process without requiring a logout/restart (resets automatically on reboot).
     """
     if platform.system() != "Darwin":
         return {"ok": False, "error": "仅 macOS 支持此一键授权操作"}
-    gid = os.getgid()
-    script = f'do shell script "chgrp {gid} /dev/bpf* && chmod g+rw /dev/bpf*" with administrator privileges'
+    uid = int(os.getuid())
+    script = (
+        f'do shell script "chown {uid}:wheel /dev/bpf* && chmod 0660 /dev/bpf*" '
+        "with administrator privileges"
+    )
     try:
         proc = subprocess.run(
             ["osascript", "-e", script],
@@ -326,7 +330,13 @@ def request_macos_bpf_permission() -> Dict[str, Any]:
         caps = check_capabilities()
         if not caps.get("has_bpf_access"):
             return {"ok": False, "error": "权限命令已执行，但仍无法读取 /dev/bpf0，请尝试重启软件。"}
-        return {"ok": True, "capabilities": caps, "message": "已成功开启本机有线抓包权限，现在可直接开始监测！"}
+        return {
+            "ok": True,
+            "capabilities": caps,
+            "message": "已为当前账号开启有线抓包权限（重启电脑前持续有效），现在可直接开始监测！",
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "管理员密码输入框等待超时，请重新点击并输入开机密码。"}
     except Exception as e:
         return {"ok": False, "error": f"无法弹出 macOS 授权框：{e}"}
 

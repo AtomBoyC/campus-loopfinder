@@ -8,20 +8,35 @@ echo ============================================================
 echo [提示] 如果不想安装 Python，请直接到 GitHub Releases 下载开袋即食版 LoopFinder.exe！
 echo.
 
-where python >nul 2>nul
+python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" >nul 2>nul
 if errorlevel 1 (
-    echo [错误] 未检测到 Python 3。
+    echo [错误] 未检测到可用的 Python 3.9+（注意：Windows 自带应用商店占位别名不算已安装）。
     echo        推荐方案：直接到 GitHub Releases 下载 LoopFinder-Windows-x64.zip，解压双击 LoopFinder.exe 即可，无需安装 Python！
-    echo        或从 https://www.python.org/ 安装 Python 3.9+（勾选 Add Python to PATH）。
+    echo        或从 https://www.python.org/ 安装 Python 3.9+（安装界面务必勾选 Add Python to PATH）。
     pause
     exit /b 1
 )
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [首次运行] 正在自动创建独立运行环境并安装组件，请稍等 1~2 分钟...
+    echo [首次运行] 正在自动创建独立虚拟环境 .venv ...
     python -m venv .venv
+    if errorlevel 1 (
+        echo [错误] 创建虚拟环境失败，请检查 Python 安装是否完整（需包含 venv 模块）。
+        pause
+        exit /b 1
+    )
+)
+
+if not exist ".venv\.deps_ok" (
+    echo [首次运行] 正在安装运行依赖组件，请保持联网并稍等 1~2 分钟...
     .venv\Scripts\python.exe -m pip install --upgrade pip >nul 2>nul
     .venv\Scripts\python.exe -m pip install -r requirements.txt
+    if errorlevel 1 (
+        echo [错误] 依赖安装未完成（请检查网络连接或校园网认证），下次双击将自动重试。
+        pause
+        exit /b 1
+    )
+    echo ok > ".venv\.deps_ok"
 )
 
 if not exist "%SystemRoot%\System32\Npcap\wpcap.dll" if not exist "%SystemRoot%\System32\wpcap.dll" (

@@ -41,8 +41,24 @@ Nov 21 09:20:18 HW-3F-East-SW02 %LBDT/4/LOOP_DETECTED: Loopback exists on Gigabi
 """.strip()
 
 
-_PORT_TOKEN = r"(?:(?:Ten-?|X)?GigabitEthernet|FastEthernet|Ethernet|GE|XGE|Gi|Fa|Te|Eth|Po)\s*\d+(?:/\d+){1,3}"
+_PORT_TOKEN = (
+    r"(?:(?:Ten-?|X)?GigabitEthernet|FastEthernet|Ethernet|GE|XGE|Gig|Ten|Fas|Gi|Fa|Te|Eth|Po)"
+    r"\s*\d+(?:/\d+){1,3}"
+)
 _MAC_TOKEN = r"(?:[0-9a-fA-F]{4}[-.][0-9a-fA-F]{4}[-.][0-9a-fA-F]{4}|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})"
+_CMD_ECHO_RE = re.compile(
+    r"^(?:>>>\s*|<[^>\n]+>\s*|\[[^\]\n]+\]\s*|[A-Za-z0-9_.\-]+[>#]\s*)"
+    r"(?:display|show|screen-length|terminal|enable|quit|exit)\b",
+    re.IGNORECASE,
+)
+_RECOVERY_WORDS = (
+    "recovered", "recovery", "disappeared", "disappear", "resume", "resumed",
+    "cleared", "loopback clear", "loop clear", "环路恢复", "环路消失", "已解除", "已恢复",
+)
+_CONFIG_NOISE_WORDS = (
+    "is enabled", "is disabled", "state : enable", "state: enable", "state : disable", "state: disable",
+    "recover-time", "interval-time", "detect-interval", "rldp state",
+)
 
 
 def parse_switch_cli_output(
@@ -94,13 +110,21 @@ def parse_switch_cli_output(
     lines = raw_text.splitlines()
     for idx, line in enumerate(lines, start=1):
         s = line.strip()
-        if not s:
+        if not s or s.startswith("---"):
+            continue
+        if _CMD_ECHO_RE.match(s):
             continue
         low = s.lower()
 
+        # Skip pure CLI table header lines & global configuration state lines
+        if ("port" in low and "vlan" in low and ("status" in low or "action" in low)) and not re.search(_PORT_TOKEN, s, re.IGNORECASE):
+            continue
+        if any(w in low for w in _CONFIG_NOISE_WORDS):
+            continue
+
         # 1. Huawei / H3C / Cisco MAC Flapping lines
         macs = re.findall(_MAC_TOKEN, s)
-        ports = re.findall(_PORT_TOKEN, s, re.IGNORECASE)
+        ports = [re.sub(r"\s+", "", p) for p in re.findall(_PORT_TOKEN, s, re.IGNORECASE)]
 
         if macs and len(ports) >= 2 and (
             "flap" in low or "move" in low or "s:" in low or "between" in low or "mac_move" in low
@@ -121,12 +145,23 @@ def parse_switch_cli_output(
             })
             continue
 
+        # Ignore recovery / loop-cleared informational notifications so they don't raise false alarms
+        if any(w in low for w in _RECOVERY_WORDS):
+            continue
+
         # 2. Loopback-detection / RLDP / Loop Detected alerts
-        if any(k in low for k in ("loopback exists", "loop_detected", "loop detected", "rldp", "detected-loop", "loop-detect")) or (
-            ports and any(k in low for k in ("block", "err-disabled", "errdisable", "shutdown", "loop"))
-            and ("yes" in low or "loop" in low or "err" in low or "block" in low)
-        ):
-            if "not detected" in low or "no loop" in low or "normal" in low and "yes" not in low:
+        explicit_loop_alert = any(
+            k in low for k in ("loopback exists", "loop_detected", "loop detected", "rldp_loop", "loopback_detected")
+        )
+        port_loop_row = bool(ports) and (
+            any(k in low for k in ("rldp", "detected-loop", "loop-detect", "lbdt"))
+            or (
+                any(k in low for k in ("block", "err-disabled", "errdisable", "shutdown", "loop"))
+                and ("yes" in low or "loop" in low or "err-disabled" in low or "errdisable" in low)
+            )
+        )
+        if explicit_loop_alert or port_loop_row:
+            if "not detected" in low or "no loop" in low or ("normal" in low and "yes" not in low):
                 continue
             for p in ports:
                 _touch_port(p, "交换机环路检测告警 / 端口阻塞", "danger")
@@ -134,7 +169,7 @@ def parse_switch_cli_output(
                 "type": "LOOP_DETECTED",
                 "severity": "danger",
                 "line": idx,
-                "title": f"交换机触发环路检测 ({', '.join(ports) if ports else '全局'})",
+                "title": f"交换机触发环路检测 ({', '.join(ports) if ports else '全局告警'})",
                 "detail": s[:180],
                 "ports": ports,
                 "raw": s,

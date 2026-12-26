@@ -91,7 +91,7 @@ if IS_WIN:
         upx=False,
         console=False,
         disable_windowed_traceback=False,
-        uac_admin=True,
+        uac_admin=False,
         icon="assets/icon.ico" if os.path.isfile("assets/icon.ico") else None,
     )
 elif IS_MAC:
@@ -126,8 +126,8 @@ elif IS_MAC:
         info_plist={
             "CFBundleName": "LoopFinder",
             "CFBundleDisplayName": "LoopFinder 校园网环路定位仪",
-            "CFBundleShortVersionString": "2.3.1",
-            "CFBundleVersion": "2.3.1",
+            "CFBundleShortVersionString": "2.3.2",
+            "CFBundleVersion": "2.3.2",
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "11.0",
             "NSLocalNetworkUsageDescription": "LoopFinder 需要访问本地局域网以检测教研室网络环路并查询弱电间交换机。",

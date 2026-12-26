@@ -8,6 +8,7 @@ broadcast storm alerts enriched with Campus Port Ledger room locations.
 from __future__ import annotations
 
 import collections
+import platform
 import re
 import socket
 import threading
@@ -45,7 +46,12 @@ class SyslogRadar:
         self.stop()
         self._stop_event.clear()
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if platform.system() == "Windows":
+            excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if excl is not None:
+                sock.setsockopt(socket.SOL_SOCKET, excl, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((bind_host, int(port)))
             sock.settimeout(0.5)

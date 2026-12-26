@@ -10,6 +10,7 @@ Supports three backends seamlessly:
 from __future__ import annotations
 
 import collections
+import ipaddress
 import json
 import os
 import platform
@@ -65,6 +66,25 @@ _SOHO_GATEWAY_IPS = {
     "192.168.124.1", "192.168.199.1", "10.0.0.1",
 }
 
+ROGUE_ACTIVE_TTL_SEC = 120.0
+ARP_CONFLICT_TTL_SEC = 90.0
+MAX_DHCP_SERVERS = 64
+
+
+def _is_private_lan_ipv4(ip_str: str) -> bool:
+    """Return True only for private/link-local unicast IPv4 addresses safe to probe on the LAN."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        return (
+            isinstance(addr, ipaddress.IPv4Address)
+            and (addr.is_private or addr.is_link_local)
+            and not addr.is_loopback
+            and not addr.is_multicast
+            and not addr.is_unspecified
+        )
+    except ValueError:
+        return False
+
 
 class CaptureController:
     """Thread-safe controller for live L2 loop & rogue router diagnostics."""
@@ -72,10 +92,12 @@ class CaptureController:
     def __init__(self, ledger: PortLedger, settings_path: Optional[str] = None) -> None:
         self.ledger = ledger
         self.settings_path = settings_path or default_data_file("settings.json")
+        self._lifecycle_lock = threading.Lock()
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
         self._probe_thread: Optional[threading.Thread] = None
+        self._http_probe_sem = threading.Semaphore(4)
 
         self.running: bool = False
         self.backend: str = "idle"
@@ -148,6 +170,7 @@ class CaptureController:
         self._loop_confidence: int = 0
         self._reasons: List[str] = []
         self._recovery_flash_ts: float = 0.0
+        self._storm_drop_ts: float = 0.0
         self._peak_broadcast_pps: float = 0.0
         self._started_at: float = 0.0
 
@@ -196,6 +219,7 @@ class CaptureController:
             self._stp_tc_total = 0
             self._peak_broadcast_pps = 0.0
             self._recovery_flash_ts = 0.0
+            self._storm_drop_ts = 0.0
             self.upstream_switch = None
             self.stp_info = None
             self._loop_confidence = 0
@@ -236,17 +260,43 @@ class CaptureController:
             pass
 
     def _is_dhcp_trusted(self, srv_ip: str) -> bool:
-        if srv_ip in self.trusted_dhcp_ips:
-            return True
-        # Simulation mode treats simulated campus DHCP 10.10.1.1 as legitimate automatically
-        if self.backend == "simulation" and srv_ip == "10.10.1.1":
-            return True
-        return False
+        # Simulation mode always uses deterministic demo policy (10.10.1.1 trusted, 192.168.1.1 rogue)
+        # so whitelisting a real office 192.168.1.1 router never breaks the interactive tutorial.
+        if self.backend == "simulation":
+            return srv_ip == "10.10.1.1"
+        return srv_ip in self.trusted_dhcp_ips
+
+    def _effective_probe_mac(self) -> str:
+        """Use the real NIC MAC on live interfaces to avoid tripping switch port-security (max-mac=1)."""
+        if self.backend != "simulation":
+            norm = normalize_mac(self.interface_mac)
+            if len(norm) == 17 and norm != "02:11:22:33:44:55":
+                return norm
+        return self._probe_mac
+
+    def _expire_stale_alerts(self, now: float) -> None:
+        stale_conflicts = [
+            ip
+            for ip, c in self._arp_conflicts.items()
+            if (now - c["last_seen"]) > ARP_CONFLICT_TTL_SEC
+            or (len(self._arp_ip_macs.get(ip, {})) < 2 and (now - c["last_seen"]) > 30.0)
+        ]
+        for ip in stale_conflicts:
+            self._arp_conflicts.pop(ip, None)
+
+    def _active_rogue_count(self, now: float) -> int:
+        return sum(
+            1
+            for s in self._dhcp_servers.values()
+            if s["is_rogue"] and (now - s["last_seen"]) <= ROGUE_ACTIVE_TTL_SEC
+        )
 
     def _recompute_status_from_latest(self) -> None:
         """Re-evaluate current loop status/confidence immediately (e.g. after DHCP whitelist change)."""
         if not self.running:
             return
+        now = time.time()
+        self._expire_stale_alerts(now)
         latest = self._history[-1] if self._history else {
             "broadcast_pps": 0.0,
             "dup_pps": 0.0,
@@ -281,7 +331,7 @@ class CaptureController:
         if self._arp_conflicts:
             score += 20
             reasons.append(f"检测到 {len(self._arp_conflicts)} 处 ARP IP/网关冲突")
-        rogue_count = sum(1 for s in self._dhcp_servers.values() if s["is_rogue"])
+        rogue_count = self._active_rogue_count(now)
         if rogue_count > 0:
             score += 15
             reasons.append(f"发现 {rogue_count} 台私接小路由器/非法 DHCP")
@@ -321,85 +371,100 @@ class CaptureController:
             frames = list(self._pcap_ring)
         return build_pcap_bytes(frames)
 
-    def start(self, interface: str, mode: str = "active", backend: str = "auto") -> Dict[str, Any]:
-        self.stop()
-        caps = check_capabilities()
-        ifaces = list_interfaces()
-        iface_obj = next((i for i in ifaces if i["name"] == interface), None)
-
-        chosen_backend = backend
-        if chosen_backend == "auto":
-            if interface == "__SIMULATION__":
-                chosen_backend = "simulation"
-            elif caps["can_live_capture"]:
-                chosen_backend = caps["preferred_backend"]
-            else:
-                return {
-                    "ok": False,
-                    "error": caps["hint"],
-                    "suggest_simulation": True,
-                }
-
-        with self._lock:
-            # Clear stale timeline events when switching between simulation and a real NIC
-            if self._last_backend != "idle" and (self._last_backend == "simulation") != (chosen_backend == "simulation"):
-                self._events.clear()
-            self.reset_metrics()
-            self._stop_event.clear()
-            self.last_error = ""
-            self.interface = interface if chosen_backend != "simulation" else "模拟教研室有线网卡 (SIM-en0)"
-            self.interface_mac = (
-                (iface_obj["mac"] if iface_obj and iface_obj.get("mac") else "")
-                or f"02:11:22:33:44:55"
-            )
-            self.probe_mode = mode if mode in ("passive", "active") else "active"
-            self.backend = chosen_backend
-            self._last_backend = chosen_backend
-            self.running = True
-            self._started_at = time.time()
-            self._status = "NORMAL"
-            self._prev_status = "NORMAL"
-            self._session_id = random.randint(100000, 999999999)
-            self._expect_tx_self_echo = chosen_backend == "scapy"
-
-        if chosen_backend == "simulation":
-            self._simulator = ClassroomSimulator()
-            self._log_event("info", "已启动「仿真演练模式」：模拟 302 大教研室路由器二层环路 + 私接 TP-LINK 路由器场景")
-            self._worker_thread = threading.Thread(target=self._run_simulation_loop, daemon=True)
-        elif chosen_backend == "mac_bpf":
-            self._log_event("info", f"已启动 macOS 原生 BPF 抓包引擎（网卡: {interface}，模式: {'主动探针+被动' if mode=='active' else '纯被动只读'}）")
-            self._worker_thread = threading.Thread(
-                target=self._run_mac_bpf_loop, args=(interface,), daemon=True
-            )
-        elif chosen_backend == "scapy":
-            scapy_iface = (iface_obj.get("scapy_name") if iface_obj else None) or interface
-            self._log_event("info", f"已启动 Scapy 二层抓包引擎（网卡: {interface}，模式: {'主动探针+被动' if mode=='active' else '纯被动只读'}）")
-            self._worker_thread = threading.Thread(
-                target=self._run_scapy_loop, args=(scapy_iface,), daemon=True
-            )
-        else:
-            self.running = False
-            return {"ok": False, "error": f"不支持的后端: {chosen_backend}"}
-
-        self._worker_thread.start()
-        if self.probe_mode == "active":
-            self._probe_thread = threading.Thread(target=self._run_active_probe_loop, daemon=True)
-            self._probe_thread.start()
-
-        return {"ok": True, "backend": chosen_backend, "interface": self.interface}
-
-    def stop(self) -> None:
+    def _stop_unlocked(self) -> None:
         self._stop_event.set()
-        if self._worker_thread and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=1.5)
-        if self._probe_thread and self._probe_thread.is_alive():
-            self._probe_thread.join(timeout=1.0)
+        wt = self._worker_thread
+        pt = self._probe_thread
+        if wt and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=1.5)
+        if pt and pt.is_alive() and pt is not threading.current_thread():
+            pt.join(timeout=1.0)
+        self._worker_thread = None
+        self._probe_thread = None
         with self._lock:
             self.running = False
             self._send_raw_fn = None
             if self._status != "IDLE":
                 self._status = "IDLE"
                 self._log_event("info", "监测已停止")
+
+    def start(self, interface: str, mode: str = "active", backend: str = "auto") -> Dict[str, Any]:
+        with self._lifecycle_lock:
+            self._stop_unlocked()
+            caps = check_capabilities()
+            ifaces = list_interfaces()
+            iface_obj = next((i for i in ifaces if i["name"] == interface), None)
+
+            chosen_backend = backend
+            if chosen_backend == "auto":
+                if interface == "__SIMULATION__":
+                    chosen_backend = "simulation"
+                elif caps["can_live_capture"]:
+                    chosen_backend = caps["preferred_backend"]
+                else:
+                    return {
+                        "ok": False,
+                        "error": caps["hint"],
+                        "suggest_simulation": True,
+                    }
+
+            session_stop = threading.Event()
+            with self._lock:
+                # Clear stale timeline events when switching between simulation and a real NIC
+                if self._last_backend != "idle" and (self._last_backend == "simulation") != (chosen_backend == "simulation"):
+                    self._events.clear()
+                self.reset_metrics()
+                self._stop_event = session_stop
+                self.last_error = ""
+                self.interface = interface if chosen_backend != "simulation" else "模拟教研室有线网卡 (SIM-en0)"
+                self.interface_mac = (
+                    (iface_obj["mac"] if iface_obj and iface_obj.get("mac") else "")
+                    or "02:11:22:33:44:55"
+                )
+                self.probe_mode = mode if mode in ("passive", "active") else "active"
+                self.backend = chosen_backend
+                self._last_backend = chosen_backend
+                self.running = True
+                self._started_at = time.time()
+                self._status = "NORMAL"
+                self._prev_status = "NORMAL"
+                self._session_id = random.randint(100000, 999999999)
+                self._expect_tx_self_echo = chosen_backend == "scapy"
+
+            if chosen_backend == "simulation":
+                self._simulator = ClassroomSimulator()
+                self._log_event("info", "已启动「仿真演练模式」：模拟 302 大教研室路由器二层环路 + 私接 TP-LINK 路由器场景")
+                self._worker_thread = threading.Thread(
+                    target=self._run_simulation_loop, args=(session_stop,), daemon=True
+                )
+            elif chosen_backend == "mac_bpf":
+                self._log_event("info", f"已启动 macOS 原生 BPF 抓包引擎（网卡: {interface}，模式: {'主动探针+被动' if self.probe_mode=='active' else '纯被动零发包'}）")
+                self._worker_thread = threading.Thread(
+                    target=self._run_mac_bpf_loop, args=(interface, session_stop), daemon=True
+                )
+            elif chosen_backend == "scapy":
+                scapy_iface = (iface_obj.get("scapy_name") if iface_obj else None) or interface
+                self._log_event("info", f"已启动 Scapy 二层抓包引擎（网卡: {interface}，模式: {'主动探针+被动' if self.probe_mode=='active' else '纯被动零发包'}）")
+                self._worker_thread = threading.Thread(
+                    target=self._run_scapy_loop, args=(scapy_iface, session_stop), daemon=True
+                )
+            else:
+                with self._lock:
+                    self.running = False
+                return {"ok": False, "error": f"不支持的后端: {chosen_backend}"}
+
+            self._worker_thread.start()
+            if self.probe_mode == "active":
+                self._probe_thread = threading.Thread(
+                    target=self._run_active_probe_loop, args=(session_stop,), daemon=True
+                )
+                self._probe_thread.start()
+
+            return {"ok": True, "backend": chosen_backend, "interface": self.interface}
+
+    def stop(self) -> None:
+        with self._lifecycle_lock:
+            self._stop_unlocked()
 
     def set_simulation_state(self, loop_active: Optional[bool] = None, rogue_dhcp_active: Optional[bool] = None) -> Dict[str, Any]:
         with self._lock:
@@ -412,7 +477,10 @@ class CaptureController:
             if rogue_dhcp_active is not None:
                 self._simulator.rogue_dhcp_active = bool(rogue_dhcp_active)
                 if not rogue_dhcp_active:
-                    self._log_event("info", "【仿真操作】已断开私接 TP-LINK 路由器电源")
+                    self._dhcp_servers.pop("192.168.1.1", None)
+                    self._web_probed_ips.discard("192.168.1.1")
+                    self._recompute_status_from_latest()
+                    self._log_event("info", "【仿真操作】已断开私接 TP-LINK 路由器电源，私接告警已清除")
             return {
                 "loop_active": self._simulator.loop_active,
                 "rogue_dhcp_active": self._simulator.rogue_dhcp_active,
@@ -423,12 +491,17 @@ class CaptureController:
         with self._lock:
             if not self.running:
                 return {"ok": False, "error": "请先开始监测网卡（或启动仿真演练模式）后再发起私接路由器扫描。"}
+            if self.probe_mode == "passive" and self.backend != "simulation":
+                return {
+                    "ok": False,
+                    "error": "当前为「纯被动只读听诊（绝对零发包）」模式，已禁止发送 DHCP 探测包；如需主动探测请先切换探测策略。",
+                }
             if self.backend == "simulation":
                 self._simulator._tick = 1  # Force immediate offer batch on next tick
                 self._log_event("info", "已发送 DHCPDISCOVER 探测广播，正在监听所有响应的路由器...")
                 return {"ok": True, "message": "已发送模拟 DHCP 探测包"}
             send_fn = self._send_raw_fn
-            mac = self.interface_mac or self._probe_mac
+            mac = self._effective_probe_mac()
 
         if send_fn is None:
             return {"ok": False, "error": "当前抓包引擎尚未就绪，无法发送二层探测帧。"}
@@ -448,13 +521,19 @@ class CaptureController:
         with self._lock:
             if not self.running:
                 return {"ok": False, "error": "请先启动监测。"}
+            if self.probe_mode == "passive" and self.backend != "simulation":
+                return {
+                    "ok": False,
+                    "error": "当前为「纯被动只读听诊（绝对零发包）」模式，已禁止发送二层探针；如需发包请先切换探测策略。",
+                }
             self._probe_seq += 1
             seq = self._probe_seq
             self._probe_sent_times[seq] = time.time()
             self._probe_echo_counts[seq] = 0
             send_fn = self._send_raw_fn
             is_sim = self.backend == "simulation"
-            frame = build_loop_probe_frame(self._probe_mac, self._session_id, seq)
+            pmac = self._effective_probe_mac()
+            frame = build_loop_probe_frame(pmac, self._session_id, seq)
 
         if is_sim:
             with self._lock:
@@ -470,14 +549,17 @@ class CaptureController:
         except Exception as e:
             return {"ok": False, "error": f"发包失败: {e}"}
 
-    def _run_active_probe_loop(self) -> None:
-        while not self._stop_event.wait(1.5):
+    def _run_active_probe_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.wait(1.5):
             with self._lock:
+                if stop_event.is_set() or stop_event is not self._stop_event:
+                    return
                 if not self.running or self.probe_mode != "active":
                     continue
-                # Safety brake: don't inject frames into an already severe broadcast storm
+                is_sim = self.backend == "simulation"
+                # Safety brake: don't inject frames onto a real wire during an already severe broadcast storm
                 last_bcast = self._history[-1]["broadcast_pps"] if self._history else 0
-                if last_bcast > 400:
+                if (not is_sim) and last_bcast > 400:
                     if not self._probe_paused_by_safety:
                         self._probe_paused_by_safety = True
                         self._log_event("warn", "安全保护触发：当前广播风暴已超过 400 pps，自动暂停主动发包，切为纯被动听诊避免加剧拥塞。")
@@ -493,8 +575,8 @@ class CaptureController:
                     self._probe_sent_times.pop(oldest, None)
                     self._probe_echo_counts.pop(oldest, None)
                 send_fn = self._send_raw_fn
-                is_sim = self.backend == "simulation"
-                frame = build_loop_probe_frame(self._probe_mac, self._session_id, seq)
+                pmac = self._effective_probe_mac()
+                frame = build_loop_probe_frame(pmac, self._session_id, seq)
 
             if not is_sim and send_fn is not None:
                 try:
@@ -502,125 +584,166 @@ class CaptureController:
                 except Exception:
                     pass
 
-    def _run_simulation_loop(self) -> None:
-        while not self._stop_event.is_set():
+    def _run_simulation_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
+            if stop_event is not self._stop_event:
+                return
             t0 = time.time()
             with self._lock:
                 seq = self._probe_seq
                 sid = self._session_id
-                pmac = self._probe_mac
+                pmac = self._effective_probe_mac()
             frames = self._simulator.generate_batch(sid, seq, pmac)
             for raw in frames:
-                self._ingest_raw_frame(raw, time.time())
+                if stop_event.is_set() or stop_event is not self._stop_event:
+                    return
+                self._ingest_raw_frame(raw, time.time(), stop_event=stop_event)
             self._maybe_roll_second()
             elapsed = time.time() - t0
-            self._stop_event.wait(max(0.05, 0.2 - elapsed))
+            stop_event.wait(max(0.05, 0.2 - elapsed))
 
-    def _run_mac_bpf_loop(self, interface: str) -> None:
+    def _run_mac_bpf_loop(self, interface: str, stop_event: threading.Event) -> None:
         from loopfinder.core.mac_bpf import MacBPFSocket
 
         bpf = None
         try:
             bpf = MacBPFSocket(interface=interface, promisc=True, see_sent=False)
             with self._lock:
-                self._send_raw_fn = bpf.send_frame
-            while not self._stop_event.is_set():
+                if stop_event is self._stop_event:
+                    self._send_raw_fn = bpf.send_frame
+            while not stop_event.is_set() and stop_event is self._stop_event:
                 for ts, raw in bpf.read_frames(timeout=0.25):
-                    if self._stop_event.is_set():
+                    if stop_event.is_set() or stop_event is not self._stop_event:
                         break
-                    self._ingest_raw_frame(raw, ts)
+                    self._ingest_raw_frame(raw, ts, stop_event=stop_event)
                 self._maybe_roll_second()
         except Exception as e:
             with self._lock:
-                self.last_error = str(e)
-                self.running = False
-                self._status = "IDLE"
-                self._log_event("danger", f"BPF 抓包异常: {e}")
+                if stop_event is self._stop_event:
+                    self.last_error = str(e)
+                    self.running = False
+                    self._status = "IDLE"
+                    self._log_event("danger", f"BPF 抓包异常: {e}")
         finally:
             with self._lock:
-                self._send_raw_fn = None
+                if stop_event is self._stop_event:
+                    self._send_raw_fn = None
             if bpf is not None:
                 bpf.close()
 
-    def _run_scapy_loop(self, scapy_iface: str) -> None:
+    def _run_scapy_loop(self, scapy_iface: str, stop_event: threading.Event) -> None:
+        l2_tx = None
+        sniffer = None
         try:
-            from scapy.all import conf, sendp  # type: ignore
+            from scapy.all import AsyncSniffer, conf, sendp  # type: ignore
 
-            l2sock = conf.L2socket(iface=scapy_iface)
+            try:
+                l2_tx = conf.L2socket(iface=scapy_iface)
+                tx_fn = lambda raw: l2_tx.send(raw)
+            except Exception:
+                l2_tx = None
+                tx_fn = lambda raw: sendp(raw, iface=scapy_iface, verbose=False)
+
             with self._lock:
-                self._send_raw_fn = lambda raw: l2sock.send(raw)
+                if stop_event is self._stop_event:
+                    self._send_raw_fn = tx_fn
 
-            # Use non-blocking select/recv loop on L2socket so stop_event reacts fast
-            sock = l2sock.ins
-            sock.settimeout(0.25)
-            while not self._stop_event.is_set():
-                try:
-                    pkt = l2sock.recv_raw()
-                    if pkt and pkt[1]:
-                        raw = bytes(pkt[1])
-                        self._ingest_raw_frame(raw, time.time())
-                except Exception:
-                    pass
+            def _on_pkt(p: Any) -> None:
+                if stop_event.is_set() or stop_event is not self._stop_event:
+                    return
+                self._ingest_raw_frame(
+                    bytes(p),
+                    float(getattr(p, "time", time.time())),
+                    stop_event=stop_event,
+                )
+
+            sniffer = AsyncSniffer(iface=scapy_iface, prn=_on_pkt, store=False)
+            sniffer.start()
+            while not stop_event.wait(0.25):
+                if stop_event is not self._stop_event:
+                    break
+                if not getattr(sniffer, "running", True):
+                    break
                 self._maybe_roll_second()
         except Exception as e:
-            # Fallback to scapy sniff() if L2socket differs on Windows Npcap
-            try:
-                from scapy.all import sendp, sniff  # type: ignore
-
-                with self._lock:
-                    self._send_raw_fn = lambda raw: sendp(raw, iface=scapy_iface, verbose=False)
-
-                while not self._stop_event.is_set():
-                    sniff(
-                        iface=scapy_iface,
-                        prn=lambda p: self._ingest_raw_frame(bytes(p), float(getattr(p, "time", time.time()))),
-                        store=False,
-                        timeout=0.4,
-                        stop_filter=lambda _: self._stop_event.is_set(),
-                    )
-                    self._maybe_roll_second()
-            except Exception as e2:
-                with self._lock:
-                    self.last_error = f"{e} / {e2}"
+            with self._lock:
+                if stop_event is self._stop_event:
+                    self.last_error = str(e)
                     self.running = False
                     self._status = "IDLE"
-                    self._log_event("danger", f"Scapy 抓包异常: {e2}")
+                    self._log_event("danger", f"Scapy 抓包异常: {e}")
         finally:
             with self._lock:
-                self._send_raw_fn = None
+                if stop_event is self._stop_event:
+                    self._send_raw_fn = None
+            if sniffer is not None:
+                try:
+                    if getattr(sniffer, "running", False):
+                        sniffer.stop()
+                except Exception:
+                    pass
+            if l2_tx is not None:
+                try:
+                    l2_tx.close()
+                except Exception:
+                    pass
+
+    def _should_probe_rogue_http(self, ip: str, is_rogue: bool) -> bool:
+        """Only probe HTTP/HTTPS when server is rogue, mode is active (not zero-packet passive), and IP is LAN-private."""
+        if not is_rogue:
+            return False
+        if self.backend == "simulation":
+            return True
+        if self.probe_mode != "active":
+            return False
+        return _is_private_lan_ipv4(ip)
 
     def _probe_rogue_http_async(self, ip: str, is_sim: bool) -> None:
         def worker() -> None:
-            if is_sim:
-                if ip == "192.168.1.1":
-                    res = {
-                        "title": "TP-LINK 无线路由器 TL-WR886N",
-                        "server": "Router Webserver",
-                        "model_hint": "TP-LINK (TL-WR886N)",
-                        "port": "80",
-                    }
+            if not self._http_probe_sem.acquire(timeout=3.0):
+                return
+            try:
+                if is_sim:
+                    if ip == "192.168.1.1":
+                        res = {
+                            "title": "TP-LINK 无线路由器 TL-WR886N",
+                            "server": "Router Webserver",
+                            "model_hint": "TP-LINK (TL-WR886N)",
+                            "port": "80",
+                        }
+                    else:
+                        res = {"title": "", "server": "", "model_hint": "", "port": ""}
                 else:
-                    res = {"title": "", "server": "", "model_hint": "", "port": ""}
-            else:
-                res = probe_router_web(ip, timeout=1.5)
-            with self._lock:
-                srv = self._dhcp_servers.get(ip)
-                if srv:
-                    srv["web_title"] = res.get("title") or srv.get("web_title") or ""
-                    if res.get("model_hint"):
-                        srv["model_hint"] = res["model_hint"]
-                    srv["web_port"] = res.get("port") or srv.get("web_port") or ""
-                    if srv.get("vendor", "").startswith("未知厂商") and srv.get("model_hint"):
-                        srv["vendor"] = srv["model_hint"]
+                    res = probe_router_web(ip, timeout=1.5)
+                with self._lock:
+                    srv = self._dhcp_servers.get(ip)
+                    if srv:
+                        srv["web_title"] = res.get("title") or srv.get("web_title") or ""
+                        if res.get("model_hint"):
+                            srv["model_hint"] = res["model_hint"]
+                        srv["web_port"] = res.get("port") or srv.get("web_port") or ""
+                        if srv.get("vendor", "").startswith("未知厂商") and srv.get("model_hint"):
+                            srv["vendor"] = srv["model_hint"]
+            finally:
+                self._http_probe_sem.release()
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _ingest_raw_frame(self, raw: bytes, ts: float) -> None:
+    def _ingest_raw_frame(
+        self,
+        raw: bytes,
+        ts: float,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
+        if stop_event is not None and (stop_event.is_set() or stop_event is not self._stop_event):
+            return
         pkt = parse_ethernet_frame(raw, ts)
         if pkt is None:
             return
 
         with self._lock:
+            if stop_event is not None and (stop_event.is_set() or stop_event is not self._stop_event):
+                return
             self._last_frame_ts = ts
             self._pcap_ring.append((ts, raw))
             self._sec_total += 1
@@ -769,6 +892,13 @@ class CaptureController:
                         vendor_display = dhcp_hint
                     existing = self._dhcp_servers.get(srv_ip)
                     if existing is None:
+                        if len(self._dhcp_servers) >= MAX_DHCP_SERVERS:
+                            oldest_ip = min(
+                                self._dhcp_servers.keys(),
+                                key=lambda k: self._dhcp_servers[k]["last_seen"],
+                            )
+                            self._dhcp_servers.pop(oldest_ip, None)
+                            self._web_probed_ips.discard(oldest_ip)
                         self._dhcp_servers[srv_ip] = {
                             "server_ip": srv_ip,
                             "server_mac": d["server_mac"],
@@ -792,7 +922,7 @@ class CaptureController:
                                 f"发现私接小路由器/非法 DHCP：{srv_ip} ({d['server_mac']} / {vendor_display})，"
                                 f"正在分配私网地址 {d['offered_ip']}",
                             )
-                        if srv_ip not in self._web_probed_ips:
+                        if srv_ip not in self._web_probed_ips and self._should_probe_rogue_http(srv_ip, is_rogue):
                             self._web_probed_ips.add(srv_ip)
                             self._probe_rogue_http_async(srv_ip, self.backend == "simulation")
                     else:
@@ -839,6 +969,10 @@ class CaptureController:
         if sip in _SOHO_GATEWAY_IPS and not self._is_dhcp_trusted(sip) and sip not in self._dhcp_servers:
             vinfo = lookup_mac_vendor(smac)
             if vinfo["category"] == "soho_router":
+                if len(self._dhcp_servers) >= MAX_DHCP_SERVERS:
+                    oldest_ip = min(self._dhcp_servers.keys(), key=lambda k: self._dhcp_servers[k]["last_seen"])
+                    self._dhcp_servers.pop(oldest_ip, None)
+                    self._web_probed_ips.discard(oldest_ip)
                 self._dhcp_servers[sip] = {
                     "server_ip": sip,
                     "server_mac": smac,
@@ -856,11 +990,13 @@ class CaptureController:
                     "model_hint": "",
                     "web_port": "",
                 }
+                can_web_probe = self._should_probe_rogue_http(sip, True)
                 self._log_event(
                     "warn",
-                    f"通过 ARP 被动发现疑似私接小路由器：{sip} ({smac} / {vinfo['vendor']})，正在探测 Web 管理型号...",
+                    f"通过 ARP 被动发现疑似私接小路由器：{sip} ({smac} / {vinfo['vendor']})"
+                    + ("，正在探测 Web 管理型号..." if can_web_probe else "（当前为纯被动零发包模式，未主动连接其 Web 页）"),
                 )
-                if sip not in self._web_probed_ips:
+                if sip not in self._web_probed_ips and can_web_probe:
                     self._web_probed_ips.add(sip)
                     self._probe_rogue_http_async(sip, self.backend == "simulation")
 
@@ -870,6 +1006,8 @@ class CaptureController:
             elapsed = now - self._cur_sec_start
             if elapsed < 0.5:
                 return
+
+            self._expire_stale_alerts(now)
 
             total_pps = round(self._sec_total / elapsed, 1)
             bcast_pps = round(self._sec_broadcast / elapsed, 1)
@@ -884,6 +1022,11 @@ class CaptureController:
             if bcast_pps > self._peak_broadcast_pps:
                 self._peak_broadcast_pps = bcast_pps
 
+            recent_window_peak = max(
+                (item["broadcast_pps"] for item in list(self._history)[-8:]),
+                default=0.0,
+            )
+
             self._history.append({
                 "ts": now,
                 "label": time.strftime("%H:%M:%S", time.localtime(now)),
@@ -897,16 +1040,21 @@ class CaptureController:
                 "probe_echo": probe_echo_cur,
             })
 
-            # Recent 2.0 seconds active probe echoes (4 x 0.5s buckets);
-            # immediately clear stale echo hold when an active storm drops cleanly to normal!
-            storm_just_dropped = (
-                self._peak_broadcast_pps >= 200
+            # Immediately clear pre-drop probe echo hold ONLY at the exact moment an active storm drops cleanly,
+            # so bisection unplug reacts in ~0.5s while low-rate storm-suppressed loops never flicker!
+            if (
+                self._prev_status == "LOOP_DETECTED"
+                and recent_window_peak >= 200
                 and bcast_pps < 80
                 and dup_pps < 5
                 and probe_echo_cur == 0
-            )
-            recent_echoes = 0 if storm_just_dropped else sum(
-                item["probe_echo"] for item in list(self._history)[-4:]
+            ):
+                self._storm_drop_ts = now
+
+            recent_echoes = sum(
+                item["probe_echo"]
+                for item in list(self._history)[-4:]
+                if item["ts"] > self._storm_drop_ts
             )
             self._probe_echo_recent = recent_echoes
 
@@ -940,7 +1088,7 @@ class CaptureController:
                 score += 20
                 reasons.append(f"检测到 {len(self._arp_conflicts)} 处 ARP IP/网关冲突")
 
-            rogue_count = sum(1 for s in self._dhcp_servers.values() if s["is_rogue"])
+            rogue_count = self._active_rogue_count(now)
             if rogue_count > 0:
                 score += 15
                 reasons.append(f"发现 {rogue_count} 台私接小路由器/非法 DHCP")
@@ -959,9 +1107,10 @@ class CaptureController:
             # Detect sudden bisection recovery (LOOP_DETECTED -> NORMAL/WARNING with massive drop!)
             if self._prev_status == "LOOP_DETECTED" and new_status != "LOOP_DETECTED" and bcast_pps < 80:
                 self._recovery_flash_ts = now
+                drop_from = max(recent_window_peak, self._peak_broadcast_pps)
                 self._log_event(
                     "success",
-                    f"风暴骤降！广播速率从峰值 {self._peak_broadcast_pps:.0f} pps 跌至 {bcast_pps:.0f} pps —— 刚刚断开的支线极可能就是环路源！",
+                    f"风暴骤降！广播速率从峰值 {drop_from:.0f} pps 跌至 {bcast_pps:.0f} pps —— 刚刚断开的支线极可能就是环路源！",
                 )
             elif self._prev_status != "LOOP_DETECTED" and new_status == "LOOP_DETECTED":
                 self._log_event("danger", f"确认存在二层环路（置信度 {score}%）：{'；'.join(reasons[:2])}")
@@ -1025,7 +1174,7 @@ class CaptureController:
                 "backend": self.backend,
                 "interface": self.interface,
                 "probe_mode": self.probe_mode,
-                "probe_mac": self._probe_mac,
+                "probe_mac": self._effective_probe_mac(),
                 "probe_seq": self._probe_seq,
                 "probe_echo_total": self._probe_echo_total,
                 "probe_echo_recent": self._probe_echo_recent,

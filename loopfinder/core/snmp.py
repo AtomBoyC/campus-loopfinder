@@ -167,6 +167,15 @@ def _decode_tlv(data: bytes, offset: int) -> Tuple[int, Any, int]:
     return tag, val, end
 
 
+class SnmpPduError(Exception):
+    """Raised when an SNMP agent returns a non-zero error-status (e.g. v1 noSuchName)."""
+
+    def __init__(self, error_status: int, error_index: int) -> None:
+        super().__init__(f"SNMP PDU error-status={error_status} at index={error_index}")
+        self.error_status = error_status
+        self.error_index = error_index
+
+
 class SnmpV2Client:
     """Lightweight UDP SNMPv1/v2c client with GET, GETBULK, and automatic GETNEXT fallback."""
 
@@ -227,6 +236,10 @@ class SnmpV2Client:
                     resp_req_id = pdu_items[0][1]
                     if resp_req_id != req_id:
                         continue
+                    err_status = int(pdu_items[1][1] or 0)
+                    err_index = int(pdu_items[2][1] or 0)
+                    if err_status != 0:
+                        raise SnmpPduError(err_status, err_index)
                     _, vbs = pdu_items[3]
                     results: List[Tuple[str, int, Any]] = []
                     for _, vb_pair in vbs:
@@ -244,10 +257,22 @@ class SnmpV2Client:
             sock.close()
 
     def get(self, oids: List[str]) -> Dict[str, Any]:
-        res = self._exchange(PDU_GET, oids)
+        remaining = list(oids)
+        res: List[Tuple[str, int, Any]] = []
+        while remaining:
+            try:
+                res = self._exchange(PDU_GET, remaining)
+                break
+            except SnmpPduError as e:
+                # In SNMPv1, one unsupported OID (noSuchName=2) fails the whole multi-varbind GET;
+                # drop the failing varbind and retry the rest so sysDescr/sysName still succeed.
+                if e.error_status == 2 and 1 <= e.error_index <= len(remaining) and len(remaining) > 1:
+                    remaining.pop(e.error_index - 1)
+                    continue
+                return {}
         out: Dict[str, Any] = {}
         for oid_str, tag, val in res:
-            if tag not in (TAG_NO_SUCH_OBJECT, TAG_NO_SUCH_INSTANCE, TAG_END_OF_MIB_VIEW):
+            if tag not in (TAG_NO_SUCH_OBJECT, TAG_NO_SUCH_INSTANCE, TAG_END_OF_MIB_VIEW, TAG_NULL):
                 out[oid_str] = val
         return out
 
@@ -264,15 +289,23 @@ class SnmpV2Client:
                     batch = self._exchange(PDU_GETNEXT, [current])
                 else:
                     batch = self._exchange(PDU_GETBULK, [current], max_repetitions=max_rep)
-            except TimeoutError:
+            except (TimeoutError, SnmpPduError) as err:
                 if not out and not self._use_getnext_only:
-                    # Legacy switch might reject GETBULK -> transparently fall back to GETNEXT
-                    self._use_getnext_only = True
-                    max_guard = max_items + 10
-                    continue
-                if not out:
+                    # Probe GETNEXT once: only downgrade permanently if GETNEXT actually succeeds
+                    try:
+                        batch = self._exchange(PDU_GETNEXT, [current])
+                        self._use_getnext_only = True
+                        max_guard = max_items + 10
+                    except (TimeoutError, SnmpPduError):
+                        if isinstance(err, SnmpPduError):
+                            return out
+                        raise err
+                elif isinstance(err, SnmpPduError):
+                    break
+                elif not out:
                     raise
-                break
+                else:
+                    break
             if not batch:
                 break
             progressed = False
@@ -386,13 +419,32 @@ def _suffix_int(oid: str, root: str) -> Optional[int]:
     return None
 
 
-def _counter_delta(v1: Optional[int], v2: Optional[int], is_64: bool = False) -> int:
+# Maximum plausible delta within a <10s dual-sample window (100G wire speed is ~148.8 Mpps / 12.5 GB/s).
+# Rejects bogus 2^32 / 2^64 wrap values when a switch resets counters or mixes 64-bit and 32-bit tables.
+_MAX_PLAUSIBLE_PKT_DELTA = 2_000_000_000
+_MAX_PLAUSIBLE_OCTET_DELTA = 250_000_000_000
+
+
+def _counter_delta(
+    v1: Optional[int],
+    v2: Optional[int],
+    is_64: bool = False,
+    src1: str = "",
+    src2: str = "",
+    max_plausible: int = _MAX_PLAUSIBLE_PKT_DELTA,
+) -> int:
     if v1 is None or v2 is None:
         return 0
+    if src1 != src2:
+        return 0
     if v2 >= v1:
-        return v2 - v1
+        delta = v2 - v1
+        return delta if delta <= max_plausible else 0
     modulus = (1 << 64) if is_64 else (1 << 32)
-    return (modulus - v1) + v2
+    if v1 >= modulus:
+        return 0
+    wrapped = (modulus - v1) + v2
+    return wrapped if wrapped <= max_plausible else 0
 
 
 def _safe_walk(client: SnmpV2Client, oid: str, max_items: int = 500) -> Dict[str, Any]:
@@ -489,7 +541,10 @@ def _extract_lldp_neighbors(client: SnmpV2Client, bp_to_if: Dict[int, int]) -> D
     return neighbors
 
 
-def _poll_counters(client: SnmpV2Client) -> Dict[str, Dict[int, int]]:
+def _poll_counters(
+    client: SnmpV2Client,
+    locked_sources: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     def _to_int_map(root: str) -> Dict[int, int]:
         raw = _safe_walk(client, root, max_items=300)
         res: Dict[int, int] = {}
@@ -499,30 +554,57 @@ def _poll_counters(client: SnmpV2Client) -> Dict[str, Dict[int, int]]:
                 res[idx] = val
         return res
 
-    hc_bcast = _to_int_map(OID_IF_HC_IN_BCAST)
-    bcast32 = {} if hc_bcast else _to_int_map(OID_IF_IN_BCAST)
-    nucast = {} if (hc_bcast or bcast32) else _to_int_map(OID_IF_IN_NUCAST)
+    def _pick(metric: str, candidates: List[Tuple[str, str, bool]]) -> Tuple[Dict[int, int], str, bool]:
+        if locked_sources and metric in locked_sources:
+            want = locked_sources[metric]
+            for tag_name, oid_root, width64 in candidates:
+                if tag_name == want:
+                    return _to_int_map(oid_root), tag_name, width64
+            return {}, "", False
+        for tag_name, oid_root, width64 in candidates:
+            data = _to_int_map(oid_root)
+            if data:
+                return data, tag_name, width64
+        return {}, "", False
 
-    hc_out_bcast = _to_int_map(OID_IF_HC_OUT_BCAST)
-    out_bcast32 = {} if hc_out_bcast else _to_int_map(OID_IF_OUT_BCAST)
-
-    hc_mcast = _to_int_map(OID_IF_HC_IN_MCAST)
-    mcast32 = {} if hc_mcast else _to_int_map(OID_IF_IN_MCAST)
-
-    hc_oct = _to_int_map(OID_IF_HC_IN_OCTETS)
-    oct32 = {} if hc_oct else _to_int_map(OID_IF_IN_OCTETS)
+    bcast_map, bcast_src, bcast_64 = _pick(
+        "bcast",
+        [("hc", OID_IF_HC_IN_BCAST, True), ("32", OID_IF_IN_BCAST, False), ("nucast", OID_IF_IN_NUCAST, False)],
+    )
+    out_bcast_map, out_bcast_src, out_bcast_64 = _pick(
+        "out_bcast",
+        [("hc", OID_IF_HC_OUT_BCAST, True), ("32", OID_IF_OUT_BCAST, False)],
+    )
+    mcast_map, mcast_src, mcast_64 = _pick(
+        "mcast",
+        [("hc", OID_IF_HC_IN_MCAST, True), ("32", OID_IF_IN_MCAST, False)],
+    )
+    oct_map, oct_src, oct_64 = _pick(
+        "octets",
+        [("hc", OID_IF_HC_IN_OCTETS, True), ("32", OID_IF_IN_OCTETS, False)],
+    )
 
     return {
-        "bcast": hc_bcast or bcast32 or nucast,
-        "bcast_64": bool(hc_bcast),
-        "out_bcast": hc_out_bcast or out_bcast32,
-        "out_bcast_64": bool(hc_out_bcast),
-        "mcast": hc_mcast or mcast32,
-        "mcast_64": bool(hc_mcast),
-        "octets": hc_oct or oct32,
-        "octets_64": bool(hc_oct),
+        "bcast": bcast_map,
+        "bcast_64": bcast_64,
+        "bcast_src": bcast_src,
+        "out_bcast": out_bcast_map,
+        "out_bcast_64": out_bcast_64,
+        "out_bcast_src": out_bcast_src,
+        "mcast": mcast_map,
+        "mcast_64": mcast_64,
+        "mcast_src": mcast_src,
+        "octets": oct_map,
+        "octets_64": oct_64,
+        "octets_src": oct_src,
         "errors": _to_int_map(OID_IF_IN_ERRORS),
         "discards": _to_int_map(OID_IF_IN_DISCARDS),
+        "sources": {
+            "bcast": bcast_src,
+            "out_bcast": out_bcast_src,
+            "mcast": mcast_src,
+            "octets": oct_src,
+        },
     }
 
 
@@ -631,9 +713,9 @@ def scan_switch_snmp(
     if elapsed_so_far < sample_interval:
         time.sleep(sample_interval - elapsed_so_far)
 
-    # 4. Sample 2: Counters + FDB (catches live MAC flapping!)
+    # 4. Sample 2: Counters + FDB (locked to exact same counter OID tables as Sample 1!)
     t2 = time.time()
-    c2 = _poll_counters(client)
+    c2 = _poll_counters(client, locked_sources=c1.get("sources"))
     fdb2 = _extract_fdb(client, bp_to_if)
     dt = max(0.5, t2 - t1)
 
@@ -691,10 +773,23 @@ def scan_switch_snmp(
         loc = active_ledger.format_location(switch_ip, name)
         speed_mbps = if_hspeeds.get(idx) or int((if_speeds.get(idx) or 0) / 1_000_000)
 
-        b_delta = _counter_delta(c1["bcast"].get(idx), c2["bcast"].get(idx), c1["bcast_64"])
-        ob_delta = _counter_delta(c1["out_bcast"].get(idx), c2["out_bcast"].get(idx), c1["out_bcast_64"])
-        m_delta = _counter_delta(c1["mcast"].get(idx), c2["mcast"].get(idx), c1["mcast_64"])
-        o_delta = _counter_delta(c1["octets"].get(idx), c2["octets"].get(idx), c1["octets_64"])
+        b_delta = _counter_delta(
+            c1["bcast"].get(idx), c2["bcast"].get(idx), c1["bcast_64"],
+            c1.get("bcast_src", ""), c2.get("bcast_src", ""),
+        )
+        ob_delta = _counter_delta(
+            c1["out_bcast"].get(idx), c2["out_bcast"].get(idx), c1["out_bcast_64"],
+            c1.get("out_bcast_src", ""), c2.get("out_bcast_src", ""),
+        )
+        m_delta = _counter_delta(
+            c1["mcast"].get(idx), c2["mcast"].get(idx), c1["mcast_64"],
+            c1.get("mcast_src", ""), c2.get("mcast_src", ""),
+        )
+        o_delta = _counter_delta(
+            c1["octets"].get(idx), c2["octets"].get(idx), c1["octets_64"],
+            c1.get("octets_src", ""), c2.get("octets_src", ""),
+            max_plausible=_MAX_PLAUSIBLE_OCTET_DELTA,
+        )
         e_delta = _counter_delta(c1["errors"].get(idx), c2["errors"].get(idx), False)
         d_delta = _counter_delta(c1["discards"].get(idx), c2["discards"].get(idx), False)
 
@@ -957,6 +1052,30 @@ def trace_loop_hops(
                 stop_reason = f"在 {scan['sys_name']} 未找到目标 MAC {norm_mac}"
                 break
             chosen_port = next((p for p in scan["ports"] if p["name"] == hit["port"]), None)
+            if chosen_port is None:
+                # MAC learned on a link-aggregation (Eth-Trunk / Port-channel) or logical interface
+                agg_port = hit.get("port") or "聚合/逻辑接口"
+                agg_loc = ledger.format_location(scan["switch_ip"], agg_port)
+                hops.append({
+                    "hop": hop_idx,
+                    "switch_ip": scan["switch_ip"],
+                    "sys_name": scan["sys_name"],
+                    "vendor": scan["vendor"],
+                    "cpu_pct": scan.get("cpu_pct"),
+                    "port": agg_port,
+                    "location": agg_loc,
+                    "broadcast_pps": 0,
+                    "risk_score": 0,
+                    "mac_count": 0,
+                    "lldp_remote": "",
+                    "note": f"MAC {norm_mac} ({hit['vendor']}) 由链路聚合/逻辑口 {agg_port} 学出（请继续排查该聚合组对端交换机）",
+                    "next_ip": "",
+                })
+                stop_reason = (
+                    f"目标 MAC {norm_mac} 在 {scan['sys_name']} 的链路聚合/逻辑口 {agg_port} 学出，"
+                    "无法通过单物理口 LLDP 自动下钻，请检查该聚合口连接的对端交换机。"
+                )
+                break
             hop_note = f"MAC {norm_mac} ({hit['vendor']}) 由此口学出"
         else:
             # Prefer non-uplink suspect ports first; fallback to highest suspect

@@ -11,6 +11,13 @@ const state = {
   bisect: null,
   audioCtx: null,
   eventSource: null,
+  renderSig: {
+    dhcp: "",
+    dups: "",
+    talkers: "",
+    events: "",
+    syslog: "",
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -112,7 +119,12 @@ function playTone(type) {
    ========================================================================= */
 async function apiGet(url) {
   const res = await fetch(url);
-  return res.json();
+  const txt = await res.text();
+  try {
+    return JSON.parse(txt);
+  } catch (_) {
+    return { ok: false, error: `HTTP ${res.status}` };
+  }
 }
 
 async function apiPost(url, data = {}) {
@@ -121,7 +133,12 @@ async function apiPost(url, data = {}) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  return res.json();
+  const txt = await res.text();
+  try {
+    return JSON.parse(txt);
+  } catch (_) {
+    return { ok: false, error: `HTTP ${res.status}` };
+  }
 }
 
 function switchTab(tabName) {
@@ -456,11 +473,19 @@ function renderChart(history) {
    ========================================================================= */
 function renderDhcpList(servers) {
   const wrap = $("dhcpList");
+  const trustedList = state.snap?.trusted_dhcp_ips || [];
+  const sig = JSON.stringify({
+    t: trustedList,
+    s: servers.map((s) => [s.server_ip, s.server_mac, s.vendor, s.model_hint, s.web_title, s.offered_ip, s.is_rogue]),
+  });
+  if (state.renderSig.dhcp === sig) return;
+  state.renderSig.dhcp = sig;
+
   if (!servers.length) {
     wrap.innerHTML = `<div class="empty-hint">暂未捕获到 DHCP/ARP 异常路由器，可点击上方「📡 扫私接路由」主动探测。</div>`;
     return;
   }
-  const savedTrusted = new Set(state.snap?.trusted_dhcp_ips || []);
+  const savedTrusted = new Set(trustedList);
   wrap.innerHTML = `<table>
     <thead><tr><th>判定</th><th>网关 IP</th><th>MAC 地址</th><th>厂商</th><th>识别型号(Web)</th><th>来源/下发IP</th><th>操作</th></tr></thead>
     <tbody>${servers.map((s) => {
@@ -508,6 +533,9 @@ function renderDhcpList(servers) {
 
 function renderDupList(dups) {
   const wrap = $("dupList");
+  const sig = JSON.stringify(dups.map((d) => [d.src_mac, d.vendor, d.category, d.detail, d.count]));
+  if (state.renderSig.dups === sig) return;
+  state.renderSig.dups = sig;
   if (!dups.length) {
     wrap.innerHTML = `<div class="empty-hint">正常网络无连续重复广播帧；若出现环路，此处立即列出循环反射的源 MAC 与厂商。</div>`;
     return;
@@ -526,6 +554,9 @@ function renderDupList(dups) {
 
 function renderTalkers(talkers) {
   const wrap = $("talkerList");
+  const sig = JSON.stringify(talkers.map((t) => [t.mac, t.vendor, t.category, t.broadcast, t.packets, t.share_pct, t.last_ip]));
+  if (state.renderSig.talkers === sig) return;
+  state.renderSig.talkers = sig;
   if (!talkers.length) {
     wrap.innerHTML = `<div class="empty-hint">开始监测后自动统计。</div>`;
     return;
@@ -546,6 +577,9 @@ function renderTalkers(talkers) {
 
 function renderEvents(events) {
   const wrap = $("eventList");
+  const sig = JSON.stringify(events.map((e) => [e.time_str, e.level, e.message]));
+  if (state.renderSig.events === sig) return;
+  state.renderSig.events = sig;
   if (!events.length) {
     wrap.innerHTML = `<div class="empty-hint">等待事件记录...</div>`;
     return;
@@ -742,6 +776,8 @@ async function runBatchScan(simulate = false) {
       await loadCachedSnmp(res.switches[0].switch_ip);
       showToast(`并发巡检完成：共 ${res.scanned_count} 台（耗时 ${res.elapsed_s}s），已打开头号可疑设备`, "success");
     }
+  } catch (e) {
+    showToast(`批量巡检请求失败: ${e}`, "danger");
   } finally {
     btn.disabled = false;
     btn.textContent = origText;
@@ -749,7 +785,12 @@ async function runBatchScan(simulate = false) {
 }
 
 async function runHopTrace(simulate = false) {
-  const start_ip = ($("hopStartIp").value || "10.10.0.1").trim();
+  const raw_start = ($("hopStartIp").value || "").trim();
+  if (!simulate && !raw_start) {
+    showToast("请先输入起点核心/汇聚交换机的管理 IP", "warn");
+    return;
+  }
+  const start_ip = simulate ? (raw_start || "10.10.0.1") : raw_start;
   const target_mac = ($("hopTargetMac").value || "").trim();
   const community = ($("snmpCommunity").value || "public").trim();
   const snmp_version = $("snmpVersion").value || "2c";
@@ -798,6 +839,8 @@ async function runHopTrace(simulate = false) {
       await loadCachedSnmp(hops[hops.length - 1].switch_ip);
       showToast(res.stop_reason || "自动逐跳追踪完成", "success", 5000);
     }
+  } catch (e) {
+    showToast(`逐跳追踪请求失败: ${e}`, "danger");
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
@@ -820,6 +863,11 @@ async function runSnmpScan(opts = {}) {
   const interval = parseFloat($("snmpInterval").value || "2.5");
   const simulate = Boolean(opts.simulate);
 
+  if (!simulate && !ip) {
+    showToast("请先输入交换机管理 IP", "warn");
+    return;
+  }
+
   if (ip) $("snmpIp").value = ip;
   const btn = $("btnSnmpScan");
   btn.disabled = true;
@@ -827,7 +875,7 @@ async function runSnmpScan(opts = {}) {
 
   try {
     const res = await apiPost("/api/snmp/scan", {
-      switch_ip: ip || "10.10.1.1",
+      switch_ip: simulate ? (ip || "10.10.1.1") : ip,
       community,
       snmp_version,
       sample_interval: interval,
@@ -1114,6 +1162,9 @@ function renderSyslogState(sys) {
 
   const wrap = $("syslogAlertTable");
   const alerts = sys.alerts || [];
+  const sig = JSON.stringify(alerts.map((a) => [a.time_str, a.source_ip, a.type, a.title, a.location, a.raw]));
+  if (state.renderSig.syslog === sig) return;
+  state.renderSig.syslog = sig;
   if (!alerts.length) {
     wrap.innerHTML = `<div class="empty-hint">暂无 Syslog 环路告警（可点击右上角「✨ 模拟注入告警」测试）。</div>`;
     return;
@@ -1132,7 +1183,12 @@ function renderSyslogState(sys) {
 }
 
 async function runL3Trace(simulate = false) {
-  const target = ($("l3TargetInput").value || "10.20.1.1").trim();
+  const raw_target = ($("l3TargetInput").value || "").trim();
+  if (!simulate && !raw_target) {
+    showToast("请先输入要探测的目标 IP 或域名", "warn");
+    return;
+  }
+  const target = simulate ? (raw_target || "10.20.1.1") : raw_target;
   const btn = simulate ? $("btnL3TraceSim") : $("btnL3Trace");
   btn.disabled = true;
   const orig = btn.textContent;
@@ -1159,6 +1215,8 @@ async function runL3Trace(simulate = false) {
         </tr>`).join("")}
       </tbody></table>`;
     if (res.has_loop) showToast("检测到三层路由环路！", "danger", 4500);
+  } catch (e) {
+    showToast(`三层探测请求失败: ${e}`, "danger");
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
@@ -1267,23 +1325,39 @@ function bindEvents() {
   };
 
   $("btnQuickDemo").onclick = async () => {
-    $("ifaceSelect").value = "__SIMULATION__";
-    await apiPost("/api/capture/start", { interface: "__SIMULATION__", mode: "active", backend: "simulation" });
-    showToast("已启动教研室环路仿真演练模式", "success");
+    const btn = $("btnQuickDemo");
+    btn.disabled = true;
+    try {
+      $("ifaceSelect").value = "__SIMULATION__";
+      const res = await apiPost("/api/capture/start", { interface: "__SIMULATION__", mode: "active", backend: "simulation" });
+      if (res.ok) showToast("已启动教研室环路仿真演练模式", "success");
+      else showToast(res.error || "启动演练失败", "danger");
+    } finally {
+      btn.disabled = false;
+    }
   };
 
   $("btnStartCapture").onclick = async () => {
-    const iface = $("ifaceSelect").value;
-    const mode = $("probeModeSelect").value;
-    const backend = iface === "__SIMULATION__" ? "simulation" : "auto";
-    const res = await apiPost("/api/capture/start", { interface: iface, mode, backend });
-    if (!res.ok) {
-      showToast(res.error || "启动失败", "danger", 5000);
-      if (res.suggest_simulation) {
-        $("ifaceSelect").value = "__SIMULATION__";
+    const btn = $("btnStartCapture");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const iface = $("ifaceSelect").value;
+      const mode = $("probeModeSelect").value;
+      const backend = iface === "__SIMULATION__" ? "simulation" : "auto";
+      const res = await apiPost("/api/capture/start", { interface: iface, mode, backend });
+      if (!res.ok) {
+        showToast(res.error || "启动失败", "danger", 5000);
+        if (res.suggest_simulation) {
+          $("ifaceSelect").value = "__SIMULATION__";
+        }
+      } else {
+        showToast(`监测已启动 (${res.backend})`, "success");
       }
-    } else {
-      showToast(`监测已启动 (${res.backend})`, "success");
+    } catch (e) {
+      showToast(`启动监测失败: ${e}`, "danger");
+    } finally {
+      btn.disabled = false;
     }
   };
 

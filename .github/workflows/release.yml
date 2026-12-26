@@ -50,15 +50,17 @@ jobs:
             Start-Sleep -Seconds 1
             try {
               $resp = Invoke-RestMethod -Uri "http://127.0.0.1:19876/api/system" -TimeoutSec 2
-              if ($resp.version) {
-                Write-Host "Smoke test OK: version=$($resp.version), has_scapy=$($resp.capabilities.has_scapy)"
+              $idx = Invoke-WebRequest -Uri "http://127.0.0.1:19876/" -UseBasicParsing -TimeoutSec 2
+              $js = Invoke-WebRequest -Uri "http://127.0.0.1:19876/static/app.js" -UseBasicParsing -TimeoutSec 2
+              if ($resp.version -and $resp.capabilities.has_scapy -and $idx.StatusCode -eq 200 -and $js.StatusCode -eq 200 -and $idx.Content.Contains("LoopFinder")) {
+                Write-Host "Smoke test OK: version=$($resp.version), has_scapy=$($resp.capabilities.has_scapy), html=$($idx.RawContentLength)B, js=$($js.RawContentLength)B"
                 $ok = $true
                 break
               }
             } catch {}
           }
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-          if (-not $ok) { throw "LoopFinder.exe smoke test failed!" }
+          if (-not $ok) { throw "LoopFinder.exe smoke test failed (version/scapy/static check)!" }
       - name: Package LoopFinder-Windows-x64.zip
         shell: pwsh
         run: |
@@ -70,13 +72,13 @@ jobs:
             LoopFinder 校园网环路定位仪 (Windows 开袋即食版)
           ========================================================
 
-          1. 直接双击 LoopFinder.exe 即可打开（弹出“是否允许更改设备”点「是」），无需安装 Python！
+          1. 直接双击 LoopFinder.exe 即可打开（普通账号免管理员密码即可用 SNMP / Console / 演练），无需安装 Python！
 
           2. 关于抓包驱动 (Npcap)：
              - 机房 SNMP 查交换机、Console 串口直连、仿真演练：打开直接就能用，不用装任何驱动！
              - 去教研室实时抓包测环路 / 扫私接路由器：需安装一次免费驱动 Npcap：
                下载地址：https://npcap.com/#download
-               （安装时请勾选 "Install Npcap in WinPcap API-compatible Mode"，装完重启本软件即可）
+               （安装时请勾选 "Install Npcap in WinPcap API-compatible Mode"，装完重启本软件即可；若个别受管电脑提示发包权限受限，可右键 LoopFinder.exe 选「以管理员身份运行」）
 
           3. 完整新手图文手册：
              https://github.com/AtomBoyC/campus-loopfinder/blob/main/docs/%E4%BD%BF%E7%94%A8%E6%89%8B%E5%86%8C.md
@@ -122,7 +124,9 @@ jobs:
           OK=0
           for i in $(seq 1 20); do
             sleep 1
-            if curl -sf http://127.0.0.1:19876/api/system | grep -q '"version"'; then
+            if curl -sf http://127.0.0.1:19876/api/system | grep -q '"version"' \
+               && curl -sf http://127.0.0.1:19876/ | grep -q 'LoopFinder' \
+               && curl -sf http://127.0.0.1:19876/static/app.js | grep -q 'renderSnapshot'; then
               echo "Smoke test OK:"
               curl -sf http://127.0.0.1:19876/api/system | head -c 300
               echo ""
@@ -177,8 +181,9 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_INPUT: ${{ inputs.tag }}
         run: |
-          TAG="${{ inputs.tag }}"
+          TAG="${TAG_INPUT}"
           if [ -z "$TAG" ]; then
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -189,15 +194,15 @@ jobs:
 
           | 你的电脑 | 下载这个文件 | 打开方式 |
           |---|---|---|
-          | **Windows 10 / 11 电脑** | `LoopFinder-Windows-x64.zip` | 解压后双击 **`LoopFinder.exe`**（弹窗点「是」）。去教研室实时抓包需额外装一次 [Npcap](https://npcap.com/#download)（勾选 WinPcap 兼容模式）；机房 SNMP / Console / 演练直接可用。 |
+          | **Windows 10 / 11 电脑** | `LoopFinder-Windows-x64.zip` | 解压后直接双击 **`LoopFinder.exe`**（普通账号免管理员密码即可打开用 SNMP / Console / 演练）。去教研室实时抓包需额外装一次 [Npcap](https://npcap.com/#download)（勾选 WinPcap 兼容模式）。 |
           | **Mac（M1 / M2 / M3 / M4 芯片）** | `LoopFinder-macOS-AppleSilicon.dmg` | 打开后把 `LoopFinder.app` 拖进 Applications。首次若被系统拦截，在终端执行一次 `xattr -cr /Applications/LoopFinder.app` 后双击打开。 |
           | **Mac（较老的 Intel 芯片）** | `LoopFinder-macOS-Intel.dmg` | 同上（查看芯片：点左上角 🍎 → 关于本机）。 |
 
           ### ✨ 本版本主要亮点
-          - **内置完整 58,800+ 条 IEEE 离线 OUI 厂商库**：彻底告别常见路由器/设备显示“未知厂商”，100% 离线精准识别华为终端/路由、荣耀、TP-LINK、小米/红米、锐捷、新华三、腾达、水星、迅捷、中兴、海康威视、苹果等全部 IEEE 注册硬件厂商（支持 MA-L / MA-M / MA-S 三级前缀）。
-          - **路由器 Web/HTTPS 型号指纹升级**：支持 301/302 跳转跟踪、HTTPS 443 探测、华为/荣耀 `/api/system/deviceinfo` 与小米 `init_info` 型号识别，以及 DHCP 报文品牌字段解析。
-          - **合法 DHCP 白名单持久化 + 一键「✓ 设为合法」**：首次打开不再默认填假地址 `10.10.1.1`；办公室/学校正常路由器点一下「✓ 设为合法」立即变绿并永久记住。
-          - **开袋即食打包 & macOS 图形化一键授权抓包**：免装 Python，macOS 打开后点顶部「🔐 一键开启本机抓包权限」弹窗输密码即可抓包；从演练切回真实网卡自动清理演练时间线。
+          - **全面代码审查与稳定性加固**：修复本地静态资源路径安全检查、快速连点重复抓包误报、Console 串口截断假风暴与端口名精准归一化匹配、SNMP 双采样计数器一致性锁定及纯被动零发包严格拦截。
+          - **校园网端口安全更友好**：主动环路探针默认使用本机有线网卡真实 MAC，避免触发接入交换机端口安全（`max-mac=1`）保护关口；Windows 版不再强制要求管理员密码即可直接启动。
+          - **内置完整 58,800+ 条 IEEE 离线 OUI 厂商库 & 路由器指纹识别**：100% 离线识别华为终端/路由、荣耀、TP-LINK、小米/红米、锐捷、新华三等厂商，支持一键「✓ 设为合法」持久化白名单。
+          - **macOS 图形化一键单用户授权抓包**：打开软件后点顶部「🔐 一键开启本机抓包权限」弹窗输密码即可（仅授权当前登录用户，安全隔离其他本地账号）。
 
           📖 **新手一步步图文教程**：[《新手使用手册》](https://github.com/AtomBoyC/campus-loopfinder/blob/main/docs/%E4%BD%BF%E7%94%A8%E6%89%8B%E5%86%8C.md) ｜ [《一页纸现场速查卡》](https://github.com/AtomBoyC/campus-loopfinder/blob/main/docs/%E7%8E%B0%E5%9C%BA%E9%80%9F%E6%9F%A5%E5%8D%A1.md)
           NOTES
@@ -205,5 +210,5 @@ jobs:
             gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit "$TAG" --notes-file release_notes.md --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" release-assets/* --title "LoopFinder $TAG（开袋即食桌面版）" --notes-file release_notes.md --repo "$GITHUB_REPOSITORY"
+            gh release create "$TAG" release-assets/* --target "$GITHUB_SHA" --title "LoopFinder $TAG（开袋即食桌面版）" --notes-file release_notes.md --repo "$GITHUB_REPOSITORY"
           fi

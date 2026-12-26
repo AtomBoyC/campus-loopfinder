@@ -1,6 +1,6 @@
 # LoopFinder · 校园网教研室与弱电间环路快速定位仪
 
-![Version](https://img.shields.io/badge/version-2.3.1-blue)
+![Version](https://img.shields.io/badge/version-2.3.2-blue)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)
 ![Python](https://img.shields.io/badge/python-3.9%2B-green)
 ![Offline](https://img.shields.io/badge/mode-100%25%20Offline-orange)
@@ -20,7 +20,7 @@
 
 | 你的电脑 | 下载这个文件 | 怎么打开 |
 |---|---|---|
-| **Windows 10 / 11** | `LoopFinder-Windows-x64.zip` | 解压后双击 **`LoopFinder.exe`**（弹窗点「是」）。机房 SNMP / Console / 演练打开就能用；去教研室实时抓包再装一次免费驱动 [Npcap](https://npcap.com/#download)（勾选 WinPcap 兼容模式）。 |
+| **Windows 10 / 11** | `LoopFinder-Windows-x64.zip` | 解压后直接双击 **`LoopFinder.exe`**（普通账号无需管理员密码即可打开用机房 SNMP / Console / 演练；去教研室实时抓包再装一次免费驱动 [Npcap](https://npcap.com/#download)，勾选 WinPcap 兼容模式）。 |
 | **Mac（M1 / M2 / M3 / M4 芯片）** | `LoopFinder-macOS-AppleSilicon.dmg` | 打开后把 **`LoopFinder.app`** 拖进 Applications。首次如被系统拦截，在终端粘贴执行一次 `xattr -cr /Applications/LoopFinder.app` 即可双击打开；进软件后点顶部 **「🔐 一键开启本机抓包权限」** 即可测教研室。 |
 | **Mac（老款 Intel 芯片）** | `LoopFinder-macOS-Intel.dmg` | 同上（点屏幕左上角 🍎 → 关于本机，看是 Apple 芯片还是 Intel）。 |
 
@@ -41,11 +41,12 @@
 ## 技术特性（给懂网络的同事）
 
 ### 1. 教研室现场定位（无需交换机权限，笔记本直连网口）
-* **主动二层环路探针（`EtherType 0x88B5`）**：macOS 内置**零依赖原生 `/dev/bpf*`**（`BIOCSSEESENT=0` 内核级过滤本机回显），Windows 支持 Npcap + Scapy；空载支路毫秒级测环，超过 400 pps 自动停发防加剧风暴。
-* **被动风暴与重复帧指纹听诊**：0.5 秒粒度实时波形图，250ms 滑动窗口帧哈希揪出正在打转的重复广播帧，内置三档灵敏度预设（小办公室 / 大教研室 / 机房大 VLAN）。
-* **私接小路由器 + ARP 冲突双捕手**：主动 `DHCPDISCOVER` + 被动 ARP 私网暴露，自动读取 80/8080 Web 管理页识别具体型号（如 `TP-LINK TL-WR886N`、`MiWiFi`），同步捕获 ARP IP/网关冲突。
+* **主动二层环路探针（`EtherType 0x88B5`）**：macOS 内置**零依赖原生 `/dev/bpf*`**（`BIOCSSEESENT=0` 内核级过滤本机回显，图形化一键单用户授权），Windows 支持 Npcap + Scapy；默认使用本机网卡真实 MAC 发包（不触发接入交换机 `max-mac=1` 端口安全关口），超过 400 pps 自动停发防加剧风暴。
+* **被动风暴与重复帧指纹听诊（支持严格零发包模式）**：0.5 秒粒度实时波形图，250ms 滑动窗口帧哈希揪出正在打转的重复广播帧；切为「纯被动只读听诊」时严格禁止一切二层探针、DHCP 广播与路由器网页连接。
+* **私接小路由器 + ARP 冲突双捕手**：主动 `DHCPDISCOVER` + 被动 ARP 私网暴露，自动探测 80/443/8080 管理页与设备信息接口识别型号（如 `TP-LINK TL-WR886N`、`HUAWEI WiFi AX3`、`MiWiFi`），支持一键 **「✓ 设为合法」** 持久化白名单，同步捕获 ARP IP/网关冲突。
+* **内置完整 58,800+ 条 IEEE 离线 OUI 厂商库**：打包官方 MA-L / MA-M / MA-S 三级硬件前缀库，断网现场 100% 离线精准识别华为终端/路由、荣耀、TP-LINK、小米/红米、锐捷、新华三、腾达、水星、海康等全部常见设备。
 * **上联交换机自动识别（LLDP / CDP / STP）**：插上未贴标签的墙面面板即可自动识别上联交换机、端口、管理 IP 与 VLAN，一键跳转弱电间排查。
-* **二分法拔线向导（带撤销）+ 声音雷达**：拔掉故障桌面支线后 1 秒内界面变绿并响起清脆恢复提示音，最快 $\lceil\log_2 N\rceil$ 步锁定单根问题网线。
+* **二分法拔线向导（带撤销）+ 声音雷达**：红/蓝/绿三色标清每步「拔掉 / 保持插着 / 已排除插回」，拔掉故障支线后 ~0.5 秒内界面变绿并响起清脆恢复提示音，最快 $\lceil\log_2 N\rceil$ 步锁定单根问题网线。
 * **一键导出 Wireshark `.pcap`**：环形缓存最近 3,000 帧原始以太网包，随时导出标准 `.pcap` 取证复盘。
 
 ### 2. 弱电间多品牌汇聚/接入交换机排查（纯 Python SNMPv1/v2c）
@@ -121,7 +122,8 @@ sudo python3 app.py
 │   │   ├── interfaces.py            # 跨平台网卡发现与权限检测
 │   │   └── simulator.py             # 校园网教研室与 3 级弱电间仿真演练引擎
 │   ├── data/
-│   │   ├── oui_vendors.py           # 离线 OUI 厂商库（覆盖国产常见家用路由器与企业交换机）
+│   │   ├── oui_vendors.py           # 离线 OUI 厂商识别与设备分类引擎
+│   │   ├── oui_ieee.tsv.gz          # 内置 58,800+ 条 IEEE 官方 MA-L/MA-M/MA-S 离线厂商库
 │   │   └── sample_ledger.csv        # 示例教研室面板台账模板
 │   └── web/
 │       ├── server.py                # 本地多线程 HTTP + SSE 实时推送服务
@@ -132,6 +134,17 @@ sudo python3 app.py
 └── tests/
     └── test_core.py                 # 单元测试与集成测试套件
 ```
+
+## 版本更新记录
+
+* **v2.3.2（稳定性与安全审查加固版）**
+  * 修复本地静态资源路径安全边界、快速连点重复启动误报、Windows 免强制管理员密码直接启动与单实例检测；
+  * 主动二层探针默认使用本机网卡真实 MAC（避免触发校园网接入交换机 `max-mac=1` 端口安全保护关口），「纯被动只读听诊」模式严格拦截一切探测发包；
+  * Console 双采样增加首轮采样完整性校验（防止串口截断造成假风暴）与全厂商端口名精准归一化（含思科 CDP 空格/换行格式）；
+  * SNMP 双采样锁定 64/32 位计数器表并增加物理线速上限校验，支持 SNMPv1 `noSuchName` 自动降级重试与聚合口（`Eth-Trunk` / `Port-channel`）MAC 追踪提示；
+  * macOS 一键抓包授权收敛为仅当前登录用户（`0660`），前端 SSE 表格按签名增量更新不再打断按钮点击。
+* **v2.3.1**：内置完整 58,820 条 IEEE 离线 OUI 厂商库，支持 HTTPS/跳转及华为、小米路由器接口型号指纹识别，新增一键「✓ 设为合法」DHCP 白名单持久化。
+* **v2.3.0**：提供 Windows / macOS（Apple Silicon & Intel）开袋即食独立桌面安装包、macOS 图形化一键开启抓包权限、三色二分法拔线向导与空白初始台账。
 
 ## 运行测试
 

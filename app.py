@@ -9,6 +9,8 @@ native desktop window (via pywebview if installed, or frameless Chrome/Edge
 from __future__ import annotations
 
 import argparse
+import http.client
+import json
 import multiprocessing
 import os
 import platform
@@ -139,6 +141,29 @@ class _DesktopBridge:
             return False
 
 
+def _check_existing_instance(port: int) -> bool:
+    """Return True if a LoopFinder instance is already listening on 127.0.0.1:port."""
+    if port <= 0:
+        return False
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.6)
+        conn.request("GET", "/api/system", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        if resp.status == 200:
+            data = json.loads(resp.read(4096).decode("utf-8", errors="ignore"))
+            return isinstance(data, dict) and data.get("app_name") == __app_name__
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return False
+
+
 def main() -> int:
     multiprocessing.freeze_support()
     _ensure_safe_stdio()
@@ -148,6 +173,12 @@ def main() -> int:
     parser.add_argument("--browser", action="store_true", help="强制在默认浏览器打开（不使用 pywebview）")
     parser.add_argument("--no-open", action="store_true", help="仅启动本地服务，不自动打开窗口")
     args, _unknown = parser.parse_known_args()
+
+    if not args.no_open and _check_existing_instance(args.port):
+        existing_url = f"http://127.0.0.1:{args.port}"
+        print(f"[提示] 检测到 {__app_name__} 已在运行 ({existing_url})，正在打开现有窗口...")
+        _open_desktop_window(existing_url, force_browser=args.browser)
+        return 0
 
     try:
         server, ctx = create_server(host="127.0.0.1", port=args.port)
@@ -215,9 +246,14 @@ def main() -> int:
         time.sleep(0.25)
         _open_desktop_window(url, force_browser=args.browser)
 
+    is_frozen_gui_fallback = bool(getattr(sys, "frozen", False)) and not use_pywebview and not args.no_open
+    started_ts = time.time()
     try:
         while True:
             time.sleep(1.0)
+            if is_frozen_gui_fallback and (time.time() - started_ts) > 30.0:
+                if (time.time() - ctx.last_client_seen_ts) > 45.0:
+                    _shutdown()
     except KeyboardInterrupt:
         _shutdown()
     return 0
